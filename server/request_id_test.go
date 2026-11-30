@@ -26,7 +26,7 @@ func runRequestID(t *testing.T, mw func(http.Handler) http.Handler, header, valu
 }
 
 func TestRequestID_KeepsIncoming(t *testing.T) {
-	ctxID, respID := runRequestID(t, RequestID(), DefaultRequestIDHeader, "abc-123")
+	ctxID, respID := runRequestID(t, MwRequestID(), DefaultRequestIDHeader, "abc-123")
 
 	if ctxID != "abc-123" || respID != "abc-123" {
 		t.Errorf("got context %q and response %q, want abc-123 for both", ctxID, respID)
@@ -47,10 +47,10 @@ func TestRequestID_Generates(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ctxID, respID := runRequestID(t, RequestID(), DefaultRequestIDHeader, tc.incoming)
+			ctxID, respID := runRequestID(t, MwRequestID(), DefaultRequestIDHeader, tc.incoming)
 
-			if len(ctxID) != 32 || ctxID == tc.incoming {
-				t.Errorf("got %q, want a new 32 character ID", ctxID)
+			if len(ctxID) != 26 || ctxID == tc.incoming {
+				t.Errorf("got %q, want a new 26 character ID", ctxID)
 			}
 			if respID != ctxID {
 				t.Errorf("response header %q does not match context ID %q", respID, ctxID)
@@ -60,8 +60,8 @@ func TestRequestID_Generates(t *testing.T) {
 }
 
 func TestRequestID_UniqueIDs(t *testing.T) {
-	a, _ := runRequestID(t, RequestID(), DefaultRequestIDHeader, "")
-	b, _ := runRequestID(t, RequestID(), DefaultRequestIDHeader, "")
+	a, _ := runRequestID(t, MwRequestID(), DefaultRequestIDHeader, "")
+	b, _ := runRequestID(t, MwRequestID(), DefaultRequestIDHeader, "")
 
 	if a == b {
 		t.Errorf("two requests got the same ID %q", a)
@@ -69,7 +69,7 @@ func TestRequestID_UniqueIDs(t *testing.T) {
 }
 
 func TestRequestID_Options(t *testing.T) {
-	mw := RequestID(
+	mw := MwRequestID(
 		WithRequestIDHeader("X-Trace"),
 		WithRequestIDGenerator(func() string { return "generated" }),
 	)
@@ -86,10 +86,10 @@ func TestRequestID_Options(t *testing.T) {
 }
 
 func TestRequestID_EmptyOptionsKeepDefaults(t *testing.T) {
-	mw := RequestID(WithRequestIDHeader(""), WithRequestIDGenerator(nil))
+	mw := MwRequestID(WithRequestIDHeader(""), WithRequestIDGenerator(nil))
 
 	ctxID, respID := runRequestID(t, mw, DefaultRequestIDHeader, "")
-	if len(ctxID) != 32 || respID != ctxID {
+	if len(ctxID) != 26 || respID != ctxID {
 		t.Errorf("got context %q and response %q, want a default ID on the default header", ctxID, respID)
 	}
 }
@@ -108,7 +108,7 @@ func TestRequestID_InErrorResponse(t *testing.T) {
 	r.Header.Set(DefaultRequestIDHeader, "req-42")
 	rec := httptest.NewRecorder()
 
-	RequestID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	MwRequestID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = Err(errors.New("boom")).Write(r.Context(), w)
 	})).ServeHTTP(rec, r)
 

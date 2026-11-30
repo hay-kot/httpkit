@@ -25,8 +25,8 @@ func Err(err error) *ErrorBuilder {
 //	  "requestId": "..."
 //	}
 //
-// The 'requestId' value comes from the RequestID middleware, or from the
-// function set with SetRequestIDFunc. It is omitted when that value is empty.
+// The 'requestId' value comes from MwRequestID, or from the function set with
+// SetRequestIDFunc. It is omitted when that value is empty.
 func Error() *ErrorBuilder {
 	return &ErrorBuilder{
 		err:    errors.New("unknown error"),
