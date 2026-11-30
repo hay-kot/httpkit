@@ -22,6 +22,7 @@ The extract package reads typed values out of a request with typed errors that a
 
 - Path parameters: `Path`, `PathInt`, and `PathAs` with any parse func (for example `uuid.Parse`)
 - JSON bodies: `Body` and `BodyStrict`, or `BodyInto` and `BodyStrictInto` to decode into a value you already have, with a `SetValidator` hook and `Validate()` method support
+- Query strings: `Query` decodes into a struct with `query` tags, any `encoding.TextUnmarshaler`, and the same validator hooks as `Body`
 
 ### errchain
 
