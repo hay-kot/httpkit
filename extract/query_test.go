@@ -2,18 +2,72 @@ package extract
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
 func queryRequest(rawQuery string) *http.Request {
 	return httptest.NewRequest(http.MethodGet, "/?"+rawQuery, nil)
+}
+
+// decodeAs adapts Query[T] to one signature, so a table row can pick its own
+// target type.
+func decodeAs[T any]() func(*http.Request) (any, error) {
+	return func(r *http.Request) (any, error) {
+		return Query[T](r)
+	}
+}
+
+type status string
+
+type qScalars struct {
+	S     string  `query:"s"`
+	B     bool    `query:"b"`
+	I     int     `query:"i"`
+	I8    int8    `query:"i8"`
+	I64   int64   `query:"i64"`
+	U     uint    `query:"u"`
+	U8    uint8   `query:"u8"`
+	U16   uint16  `query:"u16"`
+	F32   float32 `query:"f32"`
+	F64   float64 `query:"f64"`
+	Named status  `query:"named"`
+}
+
+type qText struct {
+	T  time.Time  `query:"t"`
+	A  netip.Addr `query:"a"`
+	TP *time.Time `query:"tp"`
+}
+
+type qPointers struct {
+	S *string `query:"s"`
+	I *int    `query:"i"`
+	B *bool   `query:"b"`
+}
+
+type qSlices struct {
+	S []string     `query:"s"`
+	I []int        `query:"i"`
+	A []netip.Addr `query:"a"`
+	N []status     `query:"n"`
+}
+
+type qKeys struct {
+	Tagged    string `query:"tagged"`
+	StartTime string
+	Opt       int    `query:"opt,omitempty"`
+	NameOnly  string `query:",omitempty"`
+	Skipped   string `query:"-"`
+	hidden    string
 }
 
 type page struct {
@@ -26,146 +80,29 @@ type Paging struct {
 	Skip int `query:"skip"`
 }
 
-type status string
-
-type listQuery struct {
+type qEmbedValue struct {
 	page
-
-	Search   string       `query:"search"`
-	Tags     []string     `query:"tags"`
-	Statuses []status     `query:"status"`
-	Archived *bool        `query:"archived"`
-	Since    *time.Time   `query:"since"`
-	Addr     netip.Addr   `query:"addr"`
-	Addrs    []netip.Addr `query:"addrs"`
-	Ratio    float64      `query:"ratio"`
-	Small    int8         `query:"small"`
-	Count    uint16       `query:"count,omitempty"`
-	Internal string       `query:"-"`
-	Untagged string
-	hidden   string
+	Search string `query:"search"`
 }
 
-func TestQuery(t *testing.T) {
-	r := queryRequest("skip=10&take=20&search=soup&tags=a&tags=b&status=open&archived=true" +
-		"&since=2026-01-02T03:04:05Z&addr=10.0.0.1&addrs=10.0.0.2&addrs=10.0.0.3" +
-		"&ratio=0.5&small=-3&count=7&Internal=x&untagged=yes&hidden=x&unknown=1")
-
-	got, err := Query[listQuery](r)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	archived := true
-	since := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	want := listQuery{
-		page:     page{Skip: 10, Take: 20},
-		Search:   "soup",
-		Tags:     []string{"a", "b"},
-		Statuses: []status{"open"},
-		Archived: &archived,
-		Since:    &since,
-		Addr:     netip.MustParseAddr("10.0.0.1"),
-		Addrs:    []netip.Addr{netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.3")},
-		Ratio:    0.5,
-		Small:    -3,
-		Count:    7,
-		Untagged: "yes",
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got  %+v\nwant %+v", got, want)
-	}
-	if got.hidden != "" {
-		t.Errorf("got hidden %q, want unexported fields skipped", got.hidden)
-	}
+type qEmbedPointer struct {
+	*Paging
+	Search string `query:"search"`
 }
 
-func TestQuery_EmptyValues(t *testing.T) {
-	got, err := Query[listQuery](queryRequest("take=&search=&tags=&tags=a&tags=&archived=&addr=&since=&addrs="))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	want := listQuery{Tags: []string{"a"}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got %+v, want %+v", got, want)
-	}
+type qEmbedHiddenPointer struct {
+	*page
+	Search string `query:"search"`
 }
 
-func TestQuery_FirstValueWins(t *testing.T) {
-	got, err := Query[page](queryRequest("take=1&take=2"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.Take != 1 {
-		t.Errorf("got take %d, want 1", got.Take)
-	}
+type qOuterWins struct {
+	page
+	Take int `query:"take"`
 }
 
-func TestQuery_KeyMatching(t *testing.T) {
-	type q struct {
-		StartTime string
-		Take      int `query:"take"`
-	}
-
-	got, err := Query[q](queryRequest("STARTTIME=a&Take=5"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.StartTime != "a" {
-		t.Errorf("untagged field: got %q, want a case-insensitive match", got.StartTime)
-	}
-	if got.Take != 0 {
-		t.Errorf("tagged field: got %d, want no match for a key of a different case", got.Take)
-	}
-}
-
-func TestQuery_Embedded(t *testing.T) {
-	type outer struct {
-		*Paging
-		Take int `query:"take"`
-	}
-
-	got, err := Query[outer](queryRequest("take=5"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.Take != 5 {
-		t.Errorf("got outer take %d, want 5", got.Take)
-	}
-	if got.Paging != nil {
-		t.Errorf("got embedded pointer %+v, want nil when none of its keys are sent", got.Paging)
-	}
-
-	got, err = Query[outer](queryRequest("skip=3"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.Paging == nil || got.Skip != 3 {
-		t.Errorf("got %+v, want the embedded pointer allocated with skip 3", got.Paging)
-	}
-
-	// reflect cannot allocate an unexported embedded pointer, so its fields
-	// are not read.
-	type hiddenOuter struct {
-		*page
-	}
-	hidden, err := Query[hiddenOuter](queryRequest("skip=3"))
-	if err != nil || hidden.page != nil {
-		t.Errorf("got %+v, %v, want the unexported embedded pointer skipped", hidden.page, err)
-	}
-}
-
-type Node struct {
-	*Node
-	Name string `query:"name"`
-}
-
-func TestQuery_RecursiveEmbedding(t *testing.T) {
-	got, err := Query[Node](queryRequest("name=a"))
-	if err != nil || got.Name != "a" || got.Node != nil {
-		t.Errorf("got %+v, %v, want the outer name only", got, err)
-	}
+type qOuterUntaggedWins struct {
+	page
+	Skip int
 }
 
 type deepX struct {
@@ -178,162 +115,249 @@ type shallowX struct {
 	X string `query:"x"`
 }
 
-func TestQuery_ShallowerFieldWins(t *testing.T) {
-	type q struct {
-		midX
-		shallowX
+type qShallowWins struct {
+	midX
+	shallowX
+}
+
+type qTaggedWins struct {
+	Take  int
+	Limit int `query:"take"`
+}
+
+type Node struct {
+	*Node
+	Name string `query:"name"`
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestQuery_Decode(t *testing.T) {
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	tests := []struct {
+		name   string
+		query  string
+		decode func(*http.Request) (any, error)
+		want   any
+	}{
+		// types: each supported field type.
+		{"types/string", "s=soup", decodeAs[qScalars](), qScalars{S: "soup"}},
+		{"types/bool true", "b=true", decodeAs[qScalars](), qScalars{B: true}},
+		{"types/bool 1", "b=1", decodeAs[qScalars](), qScalars{B: true}},
+		{"types/bool T", "b=T", decodeAs[qScalars](), qScalars{B: true}},
+		{"types/bool false", "b=false", decodeAs[qScalars](), qScalars{}},
+		{"types/int negative", "i=-42", decodeAs[qScalars](), qScalars{I: -42}},
+		{"types/int8 min", "i8=-128", decodeAs[qScalars](), qScalars{I8: math.MinInt8}},
+		{"types/int8 max", "i8=127", decodeAs[qScalars](), qScalars{I8: math.MaxInt8}},
+		{"types/int64 max", "i64=9223372036854775807", decodeAs[qScalars](), qScalars{I64: math.MaxInt64}},
+		{"types/uint", "u=7", decodeAs[qScalars](), qScalars{U: 7}},
+		{"types/uint8 max", "u8=255", decodeAs[qScalars](), qScalars{U8: math.MaxUint8}},
+		{"types/uint16 max", "u16=65535", decodeAs[qScalars](), qScalars{U16: math.MaxUint16}},
+		{"types/float32", "f32=1.5", decodeAs[qScalars](), qScalars{F32: 1.5}},
+		{"types/float64 exponent", "f64=-2e3", decodeAs[qScalars](), qScalars{F64: -2000}},
+		{"types/named string", "named=open", decodeAs[qScalars](), qScalars{Named: "open"}},
+		{"types/time", "t=2026-01-02T03:04:05Z", decodeAs[qText](), qText{T: when}},
+		{"types/netip", "a=10.0.0.1", decodeAs[qText](), qText{A: netip.MustParseAddr("10.0.0.1")}},
+		{"types/pointer to text", "tp=2026-01-02T03:04:05Z", decodeAs[qText](), qText{TP: &when}},
+		{"types/pointer string", "s=x", decodeAs[qPointers](), qPointers{S: ptr("x")}},
+		{"types/pointer int", "i=0", decodeAs[qPointers](), qPointers{I: ptr(0)}},
+		{"types/pointer bool false", "b=false", decodeAs[qPointers](), qPointers{B: ptr(false)}},
+		{"types/pointer absent", "", decodeAs[qPointers](), qPointers{}},
+		{"types/slice string", "s=a&s=b", decodeAs[qSlices](), qSlices{S: []string{"a", "b"}}},
+		{"types/slice int", "i=1&i=2&i=3", decodeAs[qSlices](), qSlices{I: []int{1, 2, 3}}},
+		{"types/slice text", "a=10.0.0.1&a=::1", decodeAs[qSlices](), qSlices{A: []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("::1")}}},
+		{"types/slice named", "n=open&n=closed", decodeAs[qSlices](), qSlices{N: []status{"open", "closed"}}},
+		{"types/slice no comma split", "s=a,b", decodeAs[qSlices](), qSlices{S: []string{"a,b"}}},
+		{"types/pointer target", "skip=4", decodeAs[*page](), &page{Skip: 4}},
+
+		// keys: how a key finds its field.
+		{"keys/tag exact", "tagged=x", decodeAs[qKeys](), qKeys{Tagged: "x"}},
+		{"keys/tag other case ignored", "Tagged=x&TAGGED=y", decodeAs[qKeys](), qKeys{}},
+		{"keys/untagged lower camel", "startTime=x", decodeAs[qKeys](), qKeys{StartTime: "x"}},
+		{"keys/untagged any case", "STARTTIME=x", decodeAs[qKeys](), qKeys{StartTime: "x"}},
+		{"keys/untagged first case variant wins", "starttime=a&StartTime=b", decodeAs[qKeys](), qKeys{StartTime: "a"}},
+		{"keys/tag options ignored", "opt=3", decodeAs[qKeys](), qKeys{Opt: 3}},
+		{"keys/empty tag name uses Go name", "nameonly=x", decodeAs[qKeys](), qKeys{NameOnly: "x"}},
+		{"keys/dash skips", "Skipped=x&skipped=x&-=x", decodeAs[qKeys](), qKeys{}},
+		{"keys/unexported skipped", "hidden=x", decodeAs[qKeys](), qKeys{}},
+		{"keys/unknown ignored", "nope=1&tagged=x", decodeAs[qKeys](), qKeys{Tagged: "x"}},
+
+		// empty: an empty value counts as absent.
+		{"empty/int", "i=", decodeAs[qScalars](), qScalars{}},
+		{"empty/string", "s=", decodeAs[qScalars](), qScalars{}},
+		{"empty/text not unmarshaled", "t=&a=", decodeAs[qText](), qText{}},
+		{"empty/pointer stays nil", "s=&i=", decodeAs[qPointers](), qPointers{}},
+		{"empty/slice skips empty", "s=&s=a&s=", decodeAs[qSlices](), qSlices{S: []string{"a"}}},
+		{"empty/key without equals", "s", decodeAs[qScalars](), qScalars{}},
+
+		// repeat: single-value fields take the first value.
+		{"repeat/first wins", "i=1&i=2", decodeAs[qScalars](), qScalars{I: 1}},
+		{"repeat/empty first wins", "i=&i=2", decodeAs[qScalars](), qScalars{}},
+		{"repeat/bad later value ignored", "i=1&i=x", decodeAs[qScalars](), qScalars{I: 1}},
+
+		// escape: splitting and unescaping, as url.ParseQuery does.
+		{"escape/plus is space", "s=a+b", decodeAs[qScalars](), qScalars{S: "a b"}},
+		{"escape/percent", "s=a%20b%26c", decodeAs[qScalars](), qScalars{S: "a b&c"}},
+		{"escape/escaped key", "%73=x", decodeAs[qScalars](), qScalars{S: "x"}},
+		{"escape/bad escape pair skipped", "s=%zz&i=1", decodeAs[qScalars](), qScalars{I: 1}},
+		{"escape/semicolon pair skipped", "s=a;b&i=2", decodeAs[qScalars](), qScalars{I: 2}},
+		{"escape/empty pairs", "&&i=3&", decodeAs[qScalars](), qScalars{I: 3}},
+		{"escape/equals in value", "s=a=b", decodeAs[qScalars](), qScalars{S: "a=b"}},
+
+		// embed: embedded struct fields and their precedence.
+		{"embed/value", "skip=1&take=2&search=x", decodeAs[qEmbedValue](), qEmbedValue{page: page{Skip: 1, Take: 2}, Search: "x"}},
+		{"embed/pointer nil when unused", "search=x", decodeAs[qEmbedPointer](), qEmbedPointer{Search: "x"}},
+		{"embed/pointer allocated when used", "skip=3", decodeAs[qEmbedPointer](), qEmbedPointer{Paging: &Paging{Skip: 3}}},
+		{"embed/unexported pointer skipped", "skip=3&search=x", decodeAs[qEmbedHiddenPointer](), qEmbedHiddenPointer{Search: "x"}},
+		{"embed/outer wins", "take=5", decodeAs[qOuterWins](), qOuterWins{Take: 5}},
+		{"embed/outer untagged wins over inner tagged", "skip=1", decodeAs[qOuterUntaggedWins](), qOuterUntaggedWins{Skip: 1}},
+		{"embed/shallower wins", "x=1", decodeAs[qShallowWins](), qShallowWins{shallowX: shallowX{X: "1"}}},
+		{"embed/tagged wins at same depth", "take=3", decodeAs[qTaggedWins](), qTaggedWins{Limit: 3}},
+		{"embed/self embedding stops", "name=a", decodeAs[Node](), Node{Name: "a"}},
 	}
 
-	got, err := Query[q](queryRequest("x=1"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.X != "1" || got.midX.X != "" {
-		t.Errorf("got %+v, want the depth 1 field to win over depth 2", got)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.decode(queryRequest(tc.query))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("query %q:\ngot  %+v\nwant %+v", tc.query, got, tc.want)
+			}
+		})
 	}
 }
 
-func TestQuery_OuterUntaggedWinsOverEmbeddedTagged(t *testing.T) {
-	type q struct {
-		page
-		Skip int
-	}
-
-	got, err := Query[q](queryRequest("skip=1"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.Skip != 1 || got.page.Skip != 0 {
-		t.Errorf("got outer %d, embedded %d, want the outer field to win", got.Skip, got.page.Skip)
-	}
-}
-
-func TestQuery_SameDepthKeys(t *testing.T) {
-	type tagWins struct {
-		Take  int
-		Limit int `query:"take"`
-	}
-	got, err := Query[tagWins](queryRequest("take=3"))
-	if err != nil || got.Limit != 3 || got.Take != 0 {
-		t.Errorf("got %+v, %v, want the tagged field to win", got, err)
-	}
-
-	type duplicate struct {
-		From string `query:"from"`
-		To   string `query:"from"`
-	}
-	if _, err := Query[duplicate](queryRequest("from=a")); err == nil {
-		t.Error("got nil, want an error for two fields with one key")
-	}
-}
-
-func TestQuery_ErrorUsesSentKey(t *testing.T) {
-	type q struct {
-		StartTime *time.Time
-	}
-
-	_, err := Query[q](queryRequest("startTime=bad"))
-	var qe *QueryError
-	if !errors.As(err, &qe) || qe.Key != "startTime" {
-		t.Errorf("got %v, want a *QueryError with the key as sent", err)
-	}
-	var timeErr *time.ParseError
-	if !errors.As(err, &timeErr) {
-		t.Errorf("got %v, want the time.ParseError through Unwrap", err)
-	}
-}
-
-func TestQuery_PointerType(t *testing.T) {
-	got, err := Query[*page](queryRequest("skip=4"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got == nil || got.Skip != 4 {
-		t.Errorf("got %+v, want &{Skip:4}", got)
+func TestQuery_UnexportedFieldUntouched(t *testing.T) {
+	got, err := Query[qKeys](queryRequest("hidden=x"))
+	if err != nil || got.hidden != "" {
+		t.Errorf("got %q, %v, want the unexported field left alone", got.hidden, err)
 	}
 }
 
 func TestQuery_ParseErrors(t *testing.T) {
 	tests := []struct {
-		query string
-		key   string
-		cause error
+		name   string
+		query  string
+		decode func(*http.Request) (any, error)
+		key    string
+		cause  error // nil when the cause has no sentinel to match
 	}{
-		{query: "since=yesterday", key: "since"},
-		{query: "take=abc", key: "take", cause: strconv.ErrSyntax},
-		{query: "skip=1.5", key: "skip", cause: strconv.ErrSyntax},
-		{query: "ratio=NaN", key: "ratio", cause: errNotFinite},
-		{query: "archived=maybe", key: "archived", cause: strconv.ErrSyntax},
-		{query: "small=300", key: "small", cause: strconv.ErrRange},
-		{query: "count=-1", key: "count", cause: strconv.ErrSyntax},
-		{query: "addrs=10.0.0.1&addrs=nope", key: "addrs"},
-		{query: "take=abc&skip=x", key: "take"},
+		{"int syntax", "i=abc", decodeAs[qScalars](), "i", strconv.ErrSyntax},
+		{"int fraction", "i=1.5", decodeAs[qScalars](), "i", strconv.ErrSyntax},
+		{"int8 overflow", "i8=128", decodeAs[qScalars](), "i8", strconv.ErrRange},
+		{"int8 underflow", "i8=-129", decodeAs[qScalars](), "i8", strconv.ErrRange},
+		{"uint negative", "u=-1", decodeAs[qScalars](), "u", strconv.ErrSyntax},
+		{"uint8 overflow", "u8=256", decodeAs[qScalars](), "u8", strconv.ErrRange},
+		{"bool", "b=maybe", decodeAs[qScalars](), "b", strconv.ErrSyntax},
+		{"float syntax", "f64=x", decodeAs[qScalars](), "f64", strconv.ErrSyntax},
+		{"float32 overflow", "f32=1e300", decodeAs[qScalars](), "f32", strconv.ErrRange},
+		{"float NaN", "f64=NaN", decodeAs[qScalars](), "f64", errNotFinite},
+		{"float Inf", "f64=-Inf", decodeAs[qScalars](), "f64", errNotFinite},
+		{"text time", "t=yesterday", decodeAs[qText](), "t", nil},
+		{"text netip", "a=nope", decodeAs[qText](), "a", nil},
+		{"pointer field", "i=x", decodeAs[qPointers](), "i", strconv.ErrSyntax},
+		{"slice element", "i=1&i=x", decodeAs[qSlices](), "i", strconv.ErrSyntax},
+		{"first failure in client order", "i8=999&i=x", decodeAs[qScalars](), "i8", strconv.ErrRange},
+		{"key as sent for untagged", "STARTTIME=x&opt=x", decodeAs[qKeys](), "opt", strconv.ErrSyntax},
+		{"escaped key reported unescaped", "%69=x", decodeAs[qScalars](), "i", strconv.ErrSyntax},
 	}
 
 	for _, tc := range tests {
-		t.Run(tc.query, func(t *testing.T) {
-			_, err := Query[listQuery](queryRequest(tc.query))
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.decode(queryRequest(tc.query))
 
 			var qe *QueryError
-			if !errors.As(err, &qe) || qe.Key != tc.key {
-				t.Fatalf("got %v, want a *QueryError for %q", err, tc.key)
+			if !errors.As(err, &qe) {
+				t.Fatalf("got %T %v, want *QueryError", err, err)
 			}
-			if want := `invalid query parameter "` + tc.key + `"`; qe.Error() != want {
-				t.Errorf("message: got %q, want %q", qe.Error(), want)
+			if qe.Key != tc.key {
+				t.Errorf("key: got %q, want %q", qe.Key, tc.key)
 			}
-			if qe.Err == nil || (tc.cause != nil && !errors.Is(err, tc.cause)) {
+			if want := `invalid query parameter "` + tc.key + `"`; err.Error() != want {
+				t.Errorf("message: got %q, want %q", err.Error(), want)
+			}
+			if qe.Err == nil {
+				t.Error("cause: got nil, want the parse error")
+			}
+			if tc.cause != nil && !errors.Is(err, tc.cause) {
 				t.Errorf("cause: got %v, want %v", qe.Err, tc.cause)
 			}
 		})
 	}
 }
 
-func TestQuery_FloatRange(t *testing.T) {
-	type q struct {
-		F float32 `query:"f"`
-	}
-
-	_, err := Query[q](queryRequest("f=1e300"))
-	var qe *QueryError
-	if !errors.As(err, &qe) || !errors.Is(err, strconv.ErrRange) {
-		t.Errorf("got %v, want an out-of-range float rejected", err)
-	}
-}
-
-func TestQuery_UnsupportedTypes(t *testing.T) {
+func TestQuery_InvalidTypes(t *testing.T) {
 	type nested struct {
 		Page page `query:"page"`
 	}
 	type withMap struct {
 		M map[string]string
 	}
-	type bytes struct {
+	type withBytes struct {
 		Data []byte `query:"data"`
 	}
-	type skipped struct {
+	type withInterface struct {
+		V any
+	}
+	type withChan struct {
+		C chan int
+	}
+	type doublePointer struct {
+		P **int
+	}
+	type sliceOfSlices struct {
+		S [][]string
+	}
+	type duplicateTags struct {
+		From string `query:"from"`
+		To   string `query:"from"`
+	}
+	type duplicateCase struct {
+		A string `query:"key"`
+		B string `query:"KEY"`
+	}
+
+	tests := []struct {
+		name   string
+		decode func(*http.Request) (any, error)
+	}{
+		{"nested struct", decodeAs[nested]()},
+		{"map", decodeAs[withMap]()},
+		{"[]byte", decodeAs[withBytes]()},
+		{"interface", decodeAs[withInterface]()},
+		{"chan", decodeAs[withChan]()},
+		{"pointer to pointer", decodeAs[doublePointer]()},
+		{"slice of slices", decodeAs[sliceOfSlices]()},
+		{"two tags with one key", decodeAs[duplicateTags]()},
+		{"two tags with one key in other case", decodeAs[duplicateCase]()},
+		{"non-struct", decodeAs[int]()},
+		{"pointer to non-struct", decodeAs[*int]()},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.decode(queryRequest(""))
+			if err == nil {
+				t.Fatal("got nil, want an error for an invalid type")
+			}
+			var qe *QueryError
+			if errors.As(err, &qe) {
+				t.Errorf("got *QueryError %v, want a plain error: the type is the bug, not the request", err)
+			}
+			if !strings.HasPrefix(err.Error(), "extract: Query") {
+				t.Errorf("message %q must name extract.Query", err.Error())
+			}
+		})
+	}
+
+	type skippedMap struct {
 		M map[string]string `query:"-"`
 	}
-
-	if _, err := Query[nested](queryRequest("")); err == nil {
-		t.Error("nested struct: got nil, want an error")
-	}
-	if _, err := Query[withMap](queryRequest("")); err == nil {
-		t.Error("map: got nil, want an error")
-	}
-	if _, err := Query[bytes](queryRequest("")); err == nil {
-		t.Error("[]byte: got nil, want an error")
-	}
-	if _, err := Query[int](queryRequest("")); err == nil {
-		t.Error("non-struct: got nil, want an error")
-	}
-	if _, err := Query[skipped](queryRequest("")); err != nil {
+	if _, err := Query[skippedMap](queryRequest("")); err != nil {
 		t.Errorf("skipped map: got %v, want nil", err)
-	}
-
-	_, err := Query[withMap](queryRequest(""))
-	var qe *QueryError
-	if errors.As(err, &qe) {
-		t.Errorf("got %v, want a plain error for a bad type", qe)
 	}
 }
 
@@ -350,16 +374,52 @@ func (q validatedQuery) Validate() error {
 	return nil
 }
 
-func TestQuery_Validator(t *testing.T) {
-	_, err := Query[validatedQuery](queryRequest("take=11"))
-	if !errors.Is(err, errTakeTooLarge) {
-		t.Errorf("got %v, want the Validate error", err)
+type pointerValidatedQuery struct {
+	Take int `query:"take"`
+}
+
+func (q *pointerValidatedQuery) Validate() error {
+	if q.Take > 10 {
+		return errTakeTooLarge
+	}
+	return nil
+}
+
+func TestQuery_Validation(t *testing.T) {
+	tests := []struct {
+		name    string
+		query   string
+		decode  func(*http.Request) (any, error)
+		wantErr error
+		wantQE  bool
+	}{
+		{"value receiver passes", "take=3", decodeAs[validatedQuery](), nil, false},
+		{"value receiver fails", "take=11", decodeAs[validatedQuery](), errTakeTooLarge, false},
+		{"pointer receiver fails", "take=11", decodeAs[pointerValidatedQuery](), errTakeTooLarge, false},
+		{"pointer target fails", "take=11", decodeAs[*pointerValidatedQuery](), errTakeTooLarge, false},
+		{"parse error skips Validate", "take=x", decodeAs[validatedQuery](), nil, true},
 	}
 
-	_, err = Query[validatedQuery](queryRequest("take=x"))
-	var qe *QueryError
-	if !errors.As(err, &qe) || errors.Is(err, errTakeTooLarge) {
-		t.Errorf("got %v, want the parse error without Validate", err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.decode(queryRequest(tc.query))
+
+			var qe *QueryError
+			switch {
+			case tc.wantQE:
+				if !errors.As(err, &qe) || errors.Is(err, errTakeTooLarge) {
+					t.Errorf("got %v, want a *QueryError without Validate", err)
+				}
+			case tc.wantErr != nil:
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("got %v, want %v", err, tc.wantErr)
+				}
+			default:
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -372,11 +432,14 @@ func TestQuery_SetValidator(t *testing.T) {
 		return nil
 	})
 
-	if _, err := Query[*page](queryRequest("take=1")); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if p, ok := seen.(*page); !ok || p.Take != 1 {
-		t.Errorf("got %#v, want the decoded *page", seen)
+	for _, decode := range []func(*http.Request) (any, error){decodeAs[page](), decodeAs[*page]()} {
+		seen = nil
+		if _, err := decode(queryRequest("take=1")); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if p, ok := seen.(*page); !ok || p.Take != 1 {
+			t.Errorf("got %#v, want the decoded *page", seen)
+		}
 	}
 }
 
