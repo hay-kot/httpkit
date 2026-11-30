@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,14 +15,9 @@ import (
 // the client gets the error's own text.
 type ErrorMapper func(err error) (*ErrorBuilder, bool)
 
-// ErrorLogger logs the errors ErrorHandler handles. *slog.Logger implements it.
-type ErrorLogger interface {
-	LogAttrs(ctx context.Context, level slog.Level, msg string, attrs ...slog.Attr)
-}
-
 type errorHandlerOpts struct {
 	mappers []ErrorMapper
-	logger  ErrorLogger
+	logger  *slog.Logger
 }
 
 type ErrorHandlerOptFunc func(*errorHandlerOpts)
@@ -36,11 +30,15 @@ func WithErrorMappers(mappers ...ErrorMapper) ErrorHandlerOptFunc {
 	}
 }
 
-// WithErrorLogger logs every handled error: at Error level for a 5xx status,
-// and at Debug level otherwise.
-func WithErrorLogger(l ErrorLogger) ErrorHandlerOptFunc {
+// WithErrorLogger logs every handled error to h: at Error level for a 5xx
+// status, and at Debug level otherwise. Pass logger.Handler() for a
+// *slog.Logger, or an adapter such as zerolog.NewSlogHandler.
+func WithErrorLogger(h slog.Handler) ErrorHandlerOptFunc {
 	return func(o *errorHandlerOpts) {
-		o.logger = l
+		o.logger = nil
+		if h != nil {
+			o.logger = slog.New(h)
+		}
 	}
 }
 

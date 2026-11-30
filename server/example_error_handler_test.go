@@ -28,14 +28,14 @@ func (c createItem) Validate() error {
 }
 
 func ExampleErrorHandler() {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+	logs := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.TimeKey {
 				return slog.Attr{}
 			}
 			return a
 		},
-	}))
+	})
 
 	notFound := func(err error) (*server.ErrorBuilder, bool) {
 		if !errors.Is(err, errNotFound) {
@@ -46,7 +46,7 @@ func ExampleErrorHandler() {
 
 	chain := errchain.New(server.ErrorHandler(
 		server.WithErrorMappers(notFound),
-		server.WithErrorLogger(logger),
+		server.WithErrorLogger(logs),
 	))
 
 	mux := http.NewServeMux()

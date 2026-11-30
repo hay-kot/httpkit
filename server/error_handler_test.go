@@ -24,16 +24,24 @@ type logged struct {
 	calls  int
 }
 
-func (l *logged) LogAttrs(_ context.Context, level slog.Level, _ string, attrs ...slog.Attr) {
+func (l *logged) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *logged) Handle(_ context.Context, r slog.Record) error {
 	l.calls++
-	l.level = level
+	l.level = r.Level
 	l.attrs = map[string]slog.Value{}
-	for _, a := range attrs {
+	r.Attrs(func(a slog.Attr) bool {
 		l.attrs[a.Key] = a.Value
-	}
+		return true
+	})
 	l.err, _ = l.attrs["error"].Any().(error)
 	l.status = int(l.attrs["status"].Int64())
+	return nil
 }
+
+func (l *logged) WithAttrs([]slog.Attr) slog.Handler { return l }
+
+func (l *logged) WithGroup(string) slog.Handler { return l }
 
 func runErrorHandler(t *testing.T, opts []ErrorHandlerOptFunc, h errchain.HandlerFunc) (*httptest.ResponseRecorder, *logged) {
 	t.Helper()
@@ -367,8 +375,6 @@ func TestErrorHandler_FieldErrorsVariants(t *testing.T) {
 		})
 	}
 }
-
-var _ ErrorLogger = (*slog.Logger)(nil)
 
 func TestErrorHandler_LogRecord(t *testing.T) {
 	SetRequestIDFunc(func(context.Context) string { return "req-1" })
