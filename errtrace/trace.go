@@ -43,7 +43,7 @@ func Wrap(err error) error {
 		return nil
 	}
 
-	return newTraceable(err, err.Error())
+	return newTraceable(err, "%s", err.Error())
 }
 
 // Wrapf wraps an error within a stacktrace and returns the new error.
