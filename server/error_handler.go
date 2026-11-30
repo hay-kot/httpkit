@@ -15,26 +15,23 @@ import (
 type ErrorMapper func(err error) (*ErrorBuilder, bool)
 
 type errorHandlerOpts struct {
-	mappers   []ErrorMapper
-	logger    *slog.Logger
-	noBuiltin bool
+	mappers    []ErrorMapper
+	mappersSet bool
+	logger     *slog.Logger
 }
 
 type ErrorHandlerOptFunc func(*errorHandlerOpts)
 
-// WithErrorMappers adds mappers. They run in order, and the first that
-// handles the error wins.
+// WithErrorMappers sets the mappers. They run in order, and the first that
+// handles the error wins. The list replaces the default, so include
+// DefaultErrorMapper to keep the rules for extract errors. Put app mappers
+// first, so they can override those rules:
+//
+//	server.WithErrorMappers(notFound, server.DefaultErrorMapper)
 func WithErrorMappers(mappers ...ErrorMapper) ErrorHandlerOptFunc {
 	return func(o *errorHandlerOpts) {
 		o.mappers = append(o.mappers, mappers...)
-	}
-}
-
-// WithoutBuiltinRules turns off rules 2-4 of ErrorHandler, so the mappers
-// handle every error.
-func WithoutBuiltinRules() ErrorHandlerOptFunc {
-	return func(o *errorHandlerOpts) {
-		o.noBuiltin = true
+		o.mappersSet = true
 	}
 }
 
@@ -51,16 +48,12 @@ func WithErrorLogger(h slog.Handler) ErrorHandlerOptFunc {
 }
 
 // ErrorHandler returns an errchain.ErrorHandler that writes an ErrorResp JSON
-// body for the error a handler returns. The first matching rule applies, and
-// a rule matches anywhere in the error chain, as errors.As and errors.Is do:
+// body for the error a handler returns:
 //
 //  1. The handler already started the response, or returned a ResponseError:
 //     nothing is written.
-//  2. *http.MaxBytesError: 413.
-//  3. extract.FieldErrors: 422, with a field-to-message map in data.
-//  4. *extract.ParamError, *extract.BodyError, extract.ErrNoBody: 400.
-//  5. The mappers.
-//  6. 500 "internal server error".
+//  2. The mappers, in order. Without WithErrorMappers, DefaultErrorMapper.
+//  3. 500 "internal server error".
 //
 // A mapper status outside 200-999 becomes a 500.
 func ErrorHandler(opts ...ErrorHandlerOptFunc) errchain.ErrorHandler {
@@ -103,19 +96,32 @@ func ErrorHandler(opts ...ErrorHandlerOptFunc) errchain.ErrorHandler {
 }
 
 func (o *errorHandlerOpts) response(err error) *ErrorBuilder {
-	if !o.noBuiltin {
-		if bldr := builtinResponse(err); bldr != nil {
-			return bldr
-		}
+	mappers := o.mappers
+	if !o.mappersSet {
+		mappers = defaultMappers
 	}
 
-	for _, m := range o.mappers {
+	for _, m := range mappers {
 		if bldr, ok := m(err); ok && bldr != nil {
 			return bldr
 		}
 	}
 
 	return Err(err).Status(http.StatusInternalServerError).Msg("internal server error")
+}
+
+var defaultMappers = []ErrorMapper{DefaultErrorMapper}
+
+// DefaultErrorMapper handles the errors of the extract package and request
+// size limits. The first matching rule applies, and a rule matches anywhere in
+// the error chain, as errors.As and errors.Is do:
+//
+//  1. *http.MaxBytesError: 413.
+//  2. extract.FieldErrors: 422, with a field-to-message map in data.
+//  3. *extract.ParamError, *extract.BodyError, extract.ErrNoBody: 400.
+func DefaultErrorMapper(err error) (*ErrorBuilder, bool) {
+	bldr := builtinResponse(err)
+	return bldr, bldr != nil
 }
 
 // builtinResponse applies the built-in rules in order. Each rule matches

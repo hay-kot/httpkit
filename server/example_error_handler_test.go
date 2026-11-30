@@ -45,7 +45,7 @@ func ExampleErrorHandler() {
 	}
 
 	chain := errchain.New(server.ErrorHandler(
-		server.WithErrorMappers(notFound),
+		server.WithErrorMappers(notFound, server.DefaultErrorMapper),
 		server.WithErrorLogger(logs),
 	))
 

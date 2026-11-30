@@ -171,19 +171,27 @@ func TestErrorHandler_Mappers(t *testing.T) {
 	}
 }
 
-func TestErrorHandler_BuiltInsRunBeforeMappers(t *testing.T) {
+func TestErrorHandler_MapperOrder(t *testing.T) {
 	unsetRequestIDFunc()
 
-	all := func(error) (*ErrorBuilder, bool) {
+	teapot := func(error) (*ErrorBuilder, bool) {
 		return Error().Status(http.StatusTeapot), true
 	}
+	noBody := func(http.ResponseWriter, *http.Request) error { return extract.ErrNoBody }
 
-	rec, _ := runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(all)}, func(http.ResponseWriter, *http.Request) error {
-		return extract.ErrNoBody
-	})
+	rec, _ := runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(teapot, DefaultErrorMapper)}, noBody)
+	if rec.Code != http.StatusTeapot {
+		t.Errorf("app mapper first: got %d, want %d", rec.Code, http.StatusTeapot)
+	}
 
+	rec, _ = runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(DefaultErrorMapper, teapot)}, noBody)
 	if rec.Code != http.StatusBadRequest {
-		t.Errorf("status: got %d, want %d", rec.Code, http.StatusBadRequest)
+		t.Errorf("default first: got %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+
+	rec, _ = runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers()}, noBody)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("empty list: got %d, want 500 without DefaultErrorMapper", rec.Code)
 	}
 }
 
@@ -409,29 +417,5 @@ func TestErrorHandler_JoinedErrors(t *testing.T) {
 
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("status: got %d, want 422 from the FieldErrors inside errors.Join", rec.Code)
-	}
-}
-
-func TestErrorHandler_WithoutBuiltinRules(t *testing.T) {
-	unsetRequestIDFunc()
-
-	var seen error
-	typeErrors := func(err error) (*ErrorBuilder, bool) {
-		seen = err
-		return Err(err).Status(http.StatusUnprocessableEntity).Msg("mapped"), true
-	}
-
-	rec, _ := runErrorHandler(t, []ErrorHandlerOptFunc{WithoutBuiltinRules(), WithErrorMappers(typeErrors)}, func(http.ResponseWriter, *http.Request) error {
-		return &extract.BodyError{Err: errors.New("json: cannot unmarshal")}
-	})
-	if rec.Code != http.StatusUnprocessableEntity || seen == nil {
-		t.Errorf("got %d, want the mapper to handle the BodyError", rec.Code)
-	}
-
-	rec, _ = runErrorHandler(t, []ErrorHandlerOptFunc{WithoutBuiltinRules()}, func(http.ResponseWriter, *http.Request) error {
-		return extract.ErrNoBody
-	})
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("got %d, want 500 with no rule for ErrNoBody", rec.Code)
 	}
 }
