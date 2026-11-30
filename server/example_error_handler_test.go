@@ -1,0 +1,93 @@
+package server_test
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+
+	"github.com/hay-kot/httpkit/errchain"
+	"github.com/hay-kot/httpkit/extract"
+	"github.com/hay-kot/httpkit/server"
+)
+
+var errNotFound = errors.New("not found")
+
+type createItem struct {
+	Name string `json:"name"`
+}
+
+func (c createItem) Validate() error {
+	if c.Name == "" {
+		return extract.FieldErrors{{Field: "name", Message: "is required"}}
+	}
+	return nil
+}
+
+func ExampleErrorHandler() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+
+	notFound := func(err error) (*server.ErrorBuilder, bool) {
+		if !errors.Is(err, errNotFound) {
+			return nil, false
+		}
+		return server.Err(err).Status(http.StatusNotFound).Msg("item not found"), true
+	}
+
+	chain := errchain.New(server.ErrorHandler(
+		server.WithErrorMappers(notFound),
+		server.WithErrorLogger(logger),
+	))
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /items/{id}", chain.ToHandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		id, err := extract.PathInt(r, "id")
+		if err != nil {
+			return err
+		}
+		if id != 1 {
+			return fmt.Errorf("get item %d: %w", id, errNotFound)
+		}
+		return server.JSON(w, http.StatusOK, map[string]int{"id": id})
+	}))
+	mux.Handle("POST /items", chain.ToHandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		item, err := extract.Body[createItem](r)
+		if err != nil {
+			return err
+		}
+		return server.JSON(w, http.StatusCreated, item)
+	}))
+	mux.Handle("GET /fail", chain.ToHandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		return errors.New("database is down")
+	}))
+
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/items/2", nil),
+		httptest.NewRequest(http.MethodGet, "/items/abc", nil),
+		httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{"name":""}`)),
+		httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{"name":5}`)),
+		httptest.NewRequest(http.MethodGet, "/fail", nil),
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		fmt.Println(rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+
+	// Output:
+	// 404 {"message":"item not found","statusCode":404}
+	// 400 {"message":"invalid path parameter \"id\": invalid value","statusCode":400}
+	// 422 {"message":"invalid request","statusCode":422,"data":{"name":"is required"}}
+	// 400 {"message":"invalid request body","statusCode":400}
+	// level=ERROR msg="request error" method=GET path=/fail status=500 error="database is down"
+	// 500 {"message":"internal server error","statusCode":500}
+}

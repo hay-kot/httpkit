@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -18,22 +19,30 @@ import (
 type logged struct {
 	err    error
 	status int
+	level  slog.Level
+	attrs  map[string]slog.Value
 	calls  int
 }
 
-func runErrorHandler(t *testing.T, cfg ErrorHandlerConfig, h errchain.HandlerFunc) (*httptest.ResponseRecorder, *logged) {
+func (l *logged) LogAttrs(_ context.Context, level slog.Level, _ string, attrs ...slog.Attr) {
+	l.calls++
+	l.level = level
+	l.attrs = map[string]slog.Value{}
+	for _, a := range attrs {
+		l.attrs[a.Key] = a.Value
+	}
+	l.err, _ = l.attrs["error"].Any().(error)
+	l.status = int(l.attrs["status"].Int64())
+}
+
+func runErrorHandler(t *testing.T, opts []ErrorHandlerOptFunc, h errchain.HandlerFunc) (*httptest.ResponseRecorder, *logged) {
 	t.Helper()
 
 	got := &logged{}
-	if cfg.Log == nil {
-		cfg.Log = func(_ *http.Request, err error, status int) {
-			got.err, got.status = err, status
-			got.calls++
-		}
-	}
+	opts = append([]ErrorHandlerOptFunc{WithErrorLogger(got)}, opts...)
 
 	rec := httptest.NewRecorder()
-	ErrorHandler(cfg)(h).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	ErrorHandler(opts...)(h).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	return rec, got
 }
 
@@ -98,7 +107,7 @@ func TestErrorHandler_BuiltInRules(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rec, log := runErrorHandler(t, ErrorHandlerConfig{}, func(http.ResponseWriter, *http.Request) error {
+			rec, log := runErrorHandler(t, nil, func(http.ResponseWriter, *http.Request) error {
 				return tc.err
 			})
 
@@ -137,9 +146,9 @@ func TestErrorHandler_Mappers(t *testing.T) {
 		t.Error("a mapper after the first match must not run")
 		return nil, false
 	}
-	cfg := ErrorHandlerConfig{Mappers: []ErrorMapper{skip, conflict, never}}
+	opts := []ErrorHandlerOptFunc{WithErrorMappers(skip, conflict, never)}
 
-	rec, log := runErrorHandler(t, cfg, func(http.ResponseWriter, *http.Request) error {
+	rec, log := runErrorHandler(t, opts, func(http.ResponseWriter, *http.Request) error {
 		return fmt.Errorf("create: %w", errConflict)
 	})
 
@@ -161,7 +170,7 @@ func TestErrorHandler_BuiltInsRunBeforeMappers(t *testing.T) {
 		return Error().Status(http.StatusTeapot), true
 	}
 
-	rec, _ := runErrorHandler(t, ErrorHandlerConfig{Mappers: []ErrorMapper{all}}, func(http.ResponseWriter, *http.Request) error {
+	rec, _ := runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(all)}, func(http.ResponseWriter, *http.Request) error {
 		return extract.ErrNoBody
 	})
 
@@ -174,7 +183,7 @@ func TestErrorHandler_AlreadyWritten(t *testing.T) {
 	unsetRequestIDFunc()
 
 	cause := errors.New("cause")
-	rec, log := runErrorHandler(t, ErrorHandlerConfig{}, func(w http.ResponseWriter, r *http.Request) error {
+	rec, log := runErrorHandler(t, nil, func(w http.ResponseWriter, r *http.Request) error {
 		return Err(cause).Status(http.StatusForbidden).Msg("nope").Write(r.Context(), w)
 	})
 
@@ -190,7 +199,7 @@ func TestErrorHandler_AlreadyWritten(t *testing.T) {
 }
 
 func TestErrorHandler_Success(t *testing.T) {
-	rec, log := runErrorHandler(t, ErrorHandlerConfig{}, func(w http.ResponseWriter, _ *http.Request) error {
+	rec, log := runErrorHandler(t, nil, func(w http.ResponseWriter, _ *http.Request) error {
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
@@ -204,7 +213,7 @@ func TestErrorHandler_RequestID(t *testing.T) {
 	t.Cleanup(unsetRequestIDFunc)
 	SetRequestIDFunc(func(context.Context) string { return "req-1" })
 
-	rec, _ := runErrorHandler(t, ErrorHandlerConfig{}, func(http.ResponseWriter, *http.Request) error {
+	rec, _ := runErrorHandler(t, nil, func(http.ResponseWriter, *http.Request) error {
 		return errors.New("boom")
 	})
 
@@ -227,22 +236,21 @@ func TestErrorHandler_WriteFailure(t *testing.T) {
 	unsetRequestIDFunc()
 
 	cause := errors.New("boom")
-	var gotErr error
-	cfg := ErrorHandlerConfig{Log: func(_ *http.Request, err error, _ int) { gotErr = err }}
-	h := ErrorHandler(cfg)(errchain.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+	log := &logged{}
+	h := ErrorHandler(WithErrorLogger(log))(errchain.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
 		return cause
 	}))
 
 	h.ServeHTTP(failingWriter{httptest.NewRecorder()}, httptest.NewRequest(http.MethodGet, "/", nil))
 
-	if !errors.Is(gotErr, cause) || !errors.Is(gotErr, errWrite) {
-		t.Errorf("log err %v must wrap the handler error and the write error", gotErr)
+	if !errors.Is(log.err, cause) || !errors.Is(log.err, errWrite) {
+		t.Errorf("log err %v must wrap the handler error and the write error", log.err)
 	}
 }
 
-func TestErrorHandler_NilLog(t *testing.T) {
+func TestErrorHandler_NoLogger(t *testing.T) {
 	rec := httptest.NewRecorder()
-	h := ErrorHandler(ErrorHandlerConfig{})(errchain.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+	h := ErrorHandler()(errchain.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
 		return errors.New("boom")
 	}))
 
@@ -257,7 +265,7 @@ func TestErrorHandler_PartialResponse(t *testing.T) {
 	unsetRequestIDFunc()
 
 	cause := errors.New("stream broke")
-	rec, log := runErrorHandler(t, ErrorHandlerConfig{}, func(w http.ResponseWriter, _ *http.Request) error {
+	rec, log := runErrorHandler(t, nil, func(w http.ResponseWriter, _ *http.Request) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("partial"))
 		return cause
@@ -278,7 +286,7 @@ func TestErrorHandler_MarshalFailure(t *testing.T) {
 		return Err(err).Status(http.StatusConflict).Msg("conflict").Data(map[string]any{"f": func() {}}), true
 	}
 
-	rec, log := runErrorHandler(t, ErrorHandlerConfig{Mappers: []ErrorMapper{bad}}, func(http.ResponseWriter, *http.Request) error {
+	rec, log := runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(bad)}, func(http.ResponseWriter, *http.Request) error {
 		return errors.New("boom")
 	})
 
@@ -302,7 +310,7 @@ func TestErrorHandler_InvalidMapperStatus(t *testing.T) {
 			return Err(err).Status(status).Msg("bad"), true
 		}
 
-		rec, _ := runErrorHandler(t, ErrorHandlerConfig{Mappers: []ErrorMapper{mapper}}, func(http.ResponseWriter, *http.Request) error {
+		rec, _ := runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(mapper)}, func(http.ResponseWriter, *http.Request) error {
 			return errors.New("boom")
 		})
 
@@ -320,7 +328,7 @@ func TestErrorHandler_NilBuilderMapperSkipped(t *testing.T) {
 		return Err(err).Status(http.StatusTeapot).Msg("teapot"), true
 	}
 
-	rec, _ := runErrorHandler(t, ErrorHandlerConfig{Mappers: []ErrorMapper{nilBuilder, teapot}}, func(http.ResponseWriter, *http.Request) error {
+	rec, _ := runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(nilBuilder, teapot)}, func(http.ResponseWriter, *http.Request) error {
 		return errors.New("boom")
 	})
 
@@ -345,7 +353,7 @@ func TestErrorHandler_FieldErrorsVariants(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rec, _ := runErrorHandler(t, ErrorHandlerConfig{}, func(http.ResponseWriter, *http.Request) error {
+			rec, _ := runErrorHandler(t, nil, func(http.ResponseWriter, *http.Request) error {
 				return tc.err
 			})
 
@@ -357,5 +365,43 @@ func TestErrorHandler_FieldErrorsVariants(t *testing.T) {
 				t.Errorf("data: got %#v, want %#v", body.Data, want)
 			}
 		})
+	}
+}
+
+var _ ErrorLogger = (*slog.Logger)(nil)
+
+func TestErrorHandler_LogRecord(t *testing.T) {
+	SetRequestIDFunc(func(context.Context) string { return "req-1" })
+	t.Cleanup(unsetRequestIDFunc)
+
+	_, log := runErrorHandler(t, nil, func(http.ResponseWriter, *http.Request) error {
+		return errors.New("boom")
+	})
+	if log.level != slog.LevelError {
+		t.Errorf("5xx level: got %v, want ERROR", log.level)
+	}
+	for key, want := range map[string]string{"method": "GET", "path": "/", "request_id": "req-1"} {
+		if got := log.attrs[key].String(); got != want {
+			t.Errorf("attr %s: got %q, want %q", key, got, want)
+		}
+	}
+
+	_, log = runErrorHandler(t, nil, func(http.ResponseWriter, *http.Request) error {
+		return extract.ErrNoBody
+	})
+	if log.level != slog.LevelDebug {
+		t.Errorf("4xx level: got %v, want DEBUG", log.level)
+	}
+}
+
+func TestErrorHandler_JoinedErrors(t *testing.T) {
+	unsetRequestIDFunc()
+
+	rec, _ := runErrorHandler(t, nil, func(http.ResponseWriter, *http.Request) error {
+		return fmt.Errorf("wrap: %w", errors.Join(errors.New("other"), extract.FieldErrors{{Field: "a", Message: "bad"}}))
+	})
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("status: got %d, want 422 from the FieldErrors inside errors.Join", rec.Code)
 	}
 }
