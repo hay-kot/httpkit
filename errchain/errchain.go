@@ -3,6 +3,7 @@ package errchain
 
 import (
 	"net/http"
+	"slices"
 )
 
 // Handler is an interface that is an alternative to the http.Handler interface.
@@ -85,6 +86,24 @@ func (b *ErrChain) ToHandler(h Handler, mw ...Middleware) http.Handler {
 // ToHandlerFunc does the same thing as ToHandler except that it returns a http.HandlerFunc.
 func (b *ErrChain) ToHandlerFunc(h HandlerFunc, mw ...Middleware) http.HandlerFunc {
 	return b.ToHandler(h, mw...).ServeHTTP
+}
+
+// Chain combines middleware into one Middleware. The first middleware is the
+// outermost, so requests run them in the order given, the same order Use and
+// ToHandler apply. Nil entries are skipped.
+//
+// Use it to name a group of middleware that many routes share:
+//
+//	authed := errchain.Chain(authenticate, requireVerified)
+//	mux.Get("/items", listItems, authed)
+func Chain(mw ...Middleware) Middleware {
+	// The closure runs at route registration, later than this call. A copy
+	// keeps a caller's later append into the same backing array from
+	// changing this group.
+	mws := slices.Clone(mw)
+	return func(h Handler) Handler {
+		return wrapMiddleware(h, mws)
+	}
 }
 
 // wrapMiddleware creates a new handler by wrapping middleware around a final
