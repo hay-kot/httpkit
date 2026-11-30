@@ -55,6 +55,53 @@ func TestPath_Missing(t *testing.T) {
 	}
 }
 
+func TestPath_UnknownKey(t *testing.T) {
+	serve(t, "GET /items/{id}", "/items/7", func(r *http.Request) {
+		_, err := Path(r, "slug")
+		if !errors.Is(err, ErrUnknownPathKey) {
+			t.Fatalf("got %v, want ErrUnknownPathKey", err)
+		}
+		var pe *ParamError
+		if errors.As(err, &pe) {
+			t.Errorf("got a *ParamError, which maps to 400; a route bug must not")
+		}
+	})
+}
+
+func TestPath_EmptyWildcardIsParamError(t *testing.T) {
+	serve(t, "GET /files/{rest...}", "/files/", func(r *http.Request) {
+		_, err := Path(r, "rest")
+		var pe *ParamError
+		if !errors.As(err, &pe) || errors.Is(err, ErrUnknownPathKey) {
+			t.Errorf("got %v, want a *ParamError for an empty match", err)
+		}
+	})
+}
+
+func TestPatternHasKey(t *testing.T) {
+	tests := []struct {
+		pattern string
+		key     string
+		want    bool
+	}{
+		{"GET /items/{id}", "id", true},
+		{"GET /items/{id}/tags/{tag}", "tag", true},
+		{"GET example.com/files/{rest...}", "rest", true},
+		{"/items/{id:[0-9]+}", "id", true},
+		{"/files/*", "*", true},
+		{"GET /items/{$}", "id", false},
+		{"GET /items/{identifier}", "id", false},
+		{"GET /items/{id", "id", false},
+		{"/items/*", "id", false},
+	}
+
+	for _, tc := range tests {
+		if got := patternHasKey(tc.pattern, tc.key); got != tc.want {
+			t.Errorf("patternHasKey(%q, %q) = %v, want %v", tc.pattern, tc.key, got, tc.want)
+		}
+	}
+}
+
 func TestPathInt(t *testing.T) {
 	tests := []struct {
 		name    string
