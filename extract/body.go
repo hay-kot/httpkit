@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"reflect"
 )
 
 // ErrNoBody is returned when the request has no body.
@@ -42,31 +41,46 @@ func SetValidator(fn ValidateFunc) {
 	validateFn = fn
 }
 
-// Body decodes the JSON request body into a T, then validates it with the
-// SetValidator function and T's Validate method. The body must hold exactly
-// one JSON value. When T is a pointer type, a body of null gives ErrNoBody.
-//
-// Errors:
-//   - ErrNoBody when the body is empty.
-//   - *BodyError when the JSON is malformed, does not fit T, or has data after
-//     the first value.
-//   - The read error, unchanged, when reading r.Body fails, such as
-//     *http.MaxBytesError.
-//   - The validation error, unchanged.
+// Body decodes the JSON request body into a new T and validates it. T must
+// not be a pointer type, or validation does not run; use BodyInto for that.
+// See BodyInto for the errors.
 func Body[T any](r *http.Request) (T, error) {
-	return decodeBody[T](r, false)
+	var v T
+	err := BodyInto(r, &v)
+	return v, err
 }
 
 // BodyStrict is Body, but a field that T does not have gives a *BodyError.
 func BodyStrict[T any](r *http.Request) (T, error) {
-	return decodeBody[T](r, true)
+	var v T
+	err := BodyStrictInto(r, &v)
+	return v, err
 }
 
-func decodeBody[T any](r *http.Request, strict bool) (T, error) {
-	var v T
+// BodyInto decodes the JSON request body into dst, then validates dst with the
+// SetValidator function and its Validate method. The body must hold exactly
+// one JSON value. Fields the body does not have keep their value in dst.
+//
+// Errors:
+//   - ErrNoBody when the body is empty.
+//   - *BodyError when the JSON is malformed, does not fit dst, or has data
+//     after the first value.
+//   - The read error, unchanged, when reading r.Body fails, such as
+//     *http.MaxBytesError.
+//   - The validation error, unchanged.
+func BodyInto[T any](r *http.Request, dst *T) error {
+	return decodeBody(r, dst, false)
+}
 
+// BodyStrictInto is BodyInto, but a field that dst does not have gives a
+// *BodyError.
+func BodyStrictInto[T any](r *http.Request, dst *T) error {
+	return decodeBody(r, dst, true)
+}
+
+func decodeBody(r *http.Request, dst any, strict bool) error {
 	if r.Body == nil {
-		return v, ErrNoBody
+		return ErrNoBody
 	}
 
 	body := &readErrRecorder{r: r.Body}
@@ -75,18 +89,18 @@ func decodeBody[T any](r *http.Request, strict bool) (T, error) {
 		dec.DisallowUnknownFields()
 	}
 
-	if err := dec.Decode(&v); err != nil {
-		return v, decodeError(err, body.err)
+	if err := dec.Decode(dst); err != nil {
+		return decodeError(err, body.err)
 	}
 
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		if body.err != nil {
-			return v, body.err
+			return body.err
 		}
-		return v, &BodyError{Err: errors.New("unexpected data after the JSON value")}
+		return &BodyError{Err: errors.New("unexpected data after the JSON value")}
 	}
 
-	return v, validate(&v)
+	return validate(dst)
 }
 
 // readErrRecorder keeps the read error, so a failed read, such as a client
@@ -114,22 +128,16 @@ func decodeError(err, readErr error) error {
 	return &BodyError{Err: err}
 }
 
-func validate[T any](v *T) error {
-	target := any(v)
-	if rv := reflect.ValueOf(v).Elem(); rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			return ErrNoBody
-		}
-		target = rv.Interface()
-	}
-
+// validate runs the SetValidator function, then the Validate method of v,
+// which is a pointer so that both value and pointer receivers match.
+func validate(v any) error {
 	if validateFn != nil {
-		if err := validateFn(target); err != nil {
+		if err := validateFn(v); err != nil {
 			return err
 		}
 	}
 
-	if val, ok := target.(Validator); ok {
+	if val, ok := v.(Validator); ok {
 		return val.Validate()
 	}
 

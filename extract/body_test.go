@@ -111,18 +111,21 @@ func TestBody_ReadErrorPassesThrough(t *testing.T) {
 	}
 }
 
-func TestBody_PointerType(t *testing.T) {
-	got, err := Body[*item](jsonRequest(`{"name":"a"}`))
-	if err != nil || got == nil || got.Name != "a" {
-		t.Fatalf("got %+v, %v", got, err)
+func TestBodyInto(t *testing.T) {
+	dst := item{Name: "kept", Count: 1}
+	if err := BodyInto(jsonRequest(`{"count":5}`), &dst); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := (item{Name: "kept", Count: 5}); dst != want {
+		t.Errorf("got %+v, want %+v: fields the body lacks keep their value", dst, want)
 	}
 
-	if _, err := Body[*item](jsonRequest(`null`)); !errors.Is(err, ErrNoBody) {
-		t.Errorf("null body: got %v, want ErrNoBody", err)
-	}
-
-	_, err = Body[*ptrChecked](jsonRequest(`{}`))
+	var checked ptrChecked
+	err := BodyInto(jsonRequest(`{}`), &checked)
 	assertBodyErr(t, err, errNameRequired, false, false)
+
+	err = BodyStrictInto(jsonRequest(`{"name":"a","extra":1}`), &checked)
+	assertBodyErr(t, err, nil, true, false)
 }
 
 func TestBody_MaxBytes(t *testing.T) {
@@ -194,7 +197,7 @@ func TestSetValidator(t *testing.T) {
 		return errGlobal
 	})
 
-	_, err := Body[*selfChecked](jsonRequest(`{}`))
+	_, err := Body[selfChecked](jsonRequest(`{}`))
 	if !errors.Is(err, errGlobal) {
 		t.Errorf("got %v, want the SetValidator error before Validate runs", err)
 	}
