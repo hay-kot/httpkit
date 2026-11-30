@@ -259,14 +259,14 @@ func TestQuery_FieldErrors(t *testing.T) {
 
 	// Outer fields come first, then the embedded page fields.
 	want := FieldErrors{
-		{Field: "archived", Message: "must be true or false"},
-		{Field: "since", Message: "invalid value"},
-		{Field: "addrs", Message: "invalid value"},
-		{Field: "ratio", Message: "must be a number"},
-		{Field: "small", Message: "must be a whole number in range"},
-		{Field: "count", Message: "must be a whole number"},
-		{Field: "skip", Message: "must be a whole number"},
-		{Field: "take", Message: "must be a whole number"},
+		{Field: "archived", Message: msgInvalid},
+		{Field: "since", Message: msgInvalid},
+		{Field: "addrs", Message: msgInvalid},
+		{Field: "ratio", Message: msgInvalid},
+		{Field: "small", Message: msgInvalid},
+		{Field: "count", Message: msgInvalid},
+		{Field: "skip", Message: msgInvalid},
+		{Field: "take", Message: msgInvalid},
 	}
 	if !reflect.DeepEqual(fe, want) {
 		t.Errorf("got  %v\nwant %v", fe, want)
@@ -280,8 +280,8 @@ func TestQuery_FloatRange(t *testing.T) {
 
 	_, err := Query[q](queryRequest("f=1e300"))
 	var fe FieldErrors
-	if !errors.As(err, &fe) || fe[0].Message != "must be a number in range" {
-		t.Errorf("got %v, want a range message", err)
+	if !errors.As(err, &fe) || fe[0].Message != msgInvalid {
+		t.Errorf("got %v, want an out-of-range float rejected", err)
 	}
 }
 
@@ -341,7 +341,7 @@ func TestQuery_Validator(t *testing.T) {
 	}
 
 	_, err = Query[validatedQuery](queryRequest("take=x"))
-	if !errors.As(err, &fe) || fe[0].Message != "must be a whole number" {
+	if !errors.As(err, &fe) || fe[0].Message != msgInvalid {
 		t.Errorf("got %v, want the parse error without Validate", err)
 	}
 }

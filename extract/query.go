@@ -2,7 +2,6 @@ package extract
 
 import (
 	"encoding"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -14,34 +13,23 @@ import (
 	"sync"
 )
 
-// Query decodes the URL query string of r into a T and validates it the same
-// way as Body: the SetValidator function first, then T's Validate method.
+// Query decodes the URL query string into a T, then validates it like Body.
+// T must be a struct or a pointer to a struct.
 //
-// T must be a struct or a pointer to a struct. Each exported field reads the
-// key in its `query` tag, or its Go name when it has no tag. A key from a tag
-// must match exactly. A Go name matches without regard to case, so the field
-// StartTime reads ?startTime=. The tag `query:"-"` skips a field. The fields
-// of an embedded struct are read as fields of the outer struct. As with Go
-// field promotion, the shallower field wins when two fields share a key, here
-// compared without regard to case. At the same depth a tagged field wins over
-// an untagged one, and two tagged fields with one key make T invalid.
+// A field reads the key in its `query` tag, or its Go name matched without
+// regard to case. `query:"-"` skips a field. Embedded struct fields are read
+// as outer fields; the shallowest field wins a key, and at the same depth a
+// tagged field wins.
 //
-// A field can be a string, bool, integer or float, a type that implements
-// encoding.TextUnmarshaler (such as time.Time or netip.Addr), or a pointer or
-// slice of one of these. A slice takes every value of a repeated key
-// (?tag=a&tag=b). Values are not split on commas. Other fields take the first
-// value of their key.
-//
-// An empty value, such as ?id=, counts as no value: the field keeps its zero
-// value and UnmarshalText is not called. Keys that match no field are ignored.
+// Fields can be strings, bools, numbers, encoding.TextUnmarshaler types, and
+// pointers and slices of these. A slice takes every value of a repeated key;
+// other fields take the first. An empty value is treated as absent.
 //
 // Errors:
-//   - FieldErrors when values do not parse into their fields, with one entry
-//     for each field, in field order. Field is the key as the client sent it.
-//   - The validator's error, unchanged, when validation fails.
-//   - A plain error when T is not a struct or has a field of a type Query
-//     cannot decode, such as a map or []byte, or two fields that read the
-//     same key. That is a bug in T, not in the request.
+//   - FieldErrors when values do not parse, with Message "invalid value".
+//   - The validation error, unchanged.
+//   - A plain error when T cannot be decoded, such as a map or []byte field,
+//     or two fields with one key.
 func Query[T any](r *http.Request) (T, error) {
 	var v T
 
@@ -63,19 +51,14 @@ func Query[T any](r *http.Request) (T, error) {
 	return v, validate(&v)
 }
 
-// A parseFunc parses s into dst, which is addressable. It returns the message
-// for a FieldError, or "" on success.
-type parseFunc func(dst reflect.Value, s string) string
+// A parseFunc parses s into dst, which is addressable, and reports success.
+type parseFunc func(dst reflect.Value, s string) bool
 
 type queryField struct {
-	key string
-	// fold is set for keys that come from a Go name, which match without
-	// regard to case.
-	fold  bool
+	key   string
+	fold  bool // key is a Go name, matched without regard to case
 	index []int
-	// multi fields take every value of their key. Other fields take the
-	// first value only.
-	multi bool
+	multi bool // takes every value of its key
 	set   parseFunc
 }
 
@@ -126,10 +109,9 @@ type embeddedStruct struct {
 	index []int
 }
 
-// planFields reads the fields of t one embedding depth at a time, the way
-// encoding/json does, so a shallower field always wins a key over a deeper
-// one. Keys compare without regard to case here, because an untagged field
-// matches any case of its name.
+// planFields reads t one embedding depth at a time, like encoding/json, so a
+// shallower field wins a key. Keys compare without regard to case, because an
+// untagged field matches any case of its name.
 func planFields(t reflect.Type) (*queryPlan, error) {
 	plan := &queryPlan{byKey: map[string]int{}}
 	taken := map[string]bool{}
@@ -202,9 +184,8 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 	return plan, nil
 }
 
-// resolveDepth picks the fields of one depth that get a key. A key a shallower
-// depth took stays taken. Between fields of the same depth, a tagged field
-// wins over untagged ones; any other tie is an error in the type.
+// resolveDepth picks the fields of one depth that get a key. At the same depth
+// a tagged field wins, and any other tie is an error.
 func resolveDepth(cands []queryCandidate, taken map[string]bool) ([]queryField, error) {
 	groups := map[string][]int{}
 	var order []string
@@ -229,7 +210,6 @@ func resolveDepth(cands []queryCandidate, taken map[string]bool) ([]queryField, 
 		won = append(won, cands[winner].field)
 	}
 
-	// Keep declaration order, which is the order of FieldErrors.
 	slices.SortStableFunc(won, func(a, b queryField) int {
 		return slices.Compare(a.index, b.index)
 	})
@@ -262,10 +242,9 @@ func appendIndex(index []int, i int) []int {
 	return out
 }
 
-// isEmbeddedStruct reports whether an anonymous field is a struct whose fields
-// Query reads as its own. A struct that decodes from text, such as an embedded
-// time.Time, is a normal field. An unexported embedded pointer is skipped,
-// because reflect cannot allocate it.
+// isEmbeddedStruct reports whether Query reads an anonymous field's fields as
+// its own. reflect cannot allocate an unexported embedded pointer, so it is
+// skipped.
 func isEmbeddedStruct(sf reflect.StructField) bool {
 	t := sf.Type
 	if t.Kind() == reflect.Pointer {
@@ -289,18 +268,17 @@ func fieldSetter(t reflect.Type) (set parseFunc, multi, ok bool) {
 		if !ok {
 			return nil, false, false
 		}
-		return func(dst reflect.Value, s string) string {
+		return func(dst reflect.Value, s string) bool {
 			ptr := reflect.New(elem)
-			if msg := parse(ptr.Elem(), s); msg != "" {
-				return msg
+			if !parse(ptr.Elem(), s) {
+				return false
 			}
 			dst.Set(ptr)
-			return ""
+			return true
 		}, false, true
 
 	case reflect.Slice:
-		// A []byte has no single obvious query form (raw text, base64 or a
-		// list of numbers), so Query rejects it rather than pick one.
+		// []byte has no single query form: raw text, base64 or numbers.
 		if t.Elem().Kind() == reflect.Uint8 {
 			return nil, false, false
 		}
@@ -308,25 +286,26 @@ func fieldSetter(t reflect.Type) (set parseFunc, multi, ok bool) {
 		if !ok {
 			return nil, false, false
 		}
-		return func(dst reflect.Value, s string) string {
+		return func(dst reflect.Value, s string) bool {
 			n := dst.Len()
 			if n == dst.Cap() {
-				// Lists in a query string are short, so start at 4 instead of
-				// growing through 1 and 2.
+				// Query lists are short; start at 4 to skip growing via 1 and 2.
 				dst.Grow(max(n, 4))
 			}
 			dst.SetLen(n + 1)
-			if msg := parse(dst.Index(n), s); msg != "" {
+			if !parse(dst.Index(n), s) {
 				dst.SetLen(n)
-				return msg
+				return false
 			}
-			return ""
+			return true
 		}, true, true
 
 	default:
 		return nil, false, false
 	}
 }
+
+var textUnmarshaler = reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()
 
 func isTextUnmarshaler(t reflect.Type) bool {
 	return reflect.PointerTo(t).Implements(textUnmarshaler)
@@ -353,83 +332,59 @@ func scalarParser(t reflect.Type) (parseFunc, bool) {
 	}
 }
 
-const (
-	msgInvalid     = "invalid value"
-	msgBool        = "must be true or false"
-	msgWhole       = "must be a whole number"
-	msgWholeRange  = "must be a whole number in range"
-	msgNumber      = "must be a number"
-	msgNumberRange = "must be a number in range"
-)
+const msgInvalid = "invalid value"
 
-func parseText(dst reflect.Value, s string) string {
-	u := dst.Addr().Interface().(encoding.TextUnmarshaler)
-	if err := u.UnmarshalText([]byte(s)); err != nil {
-		return msgInvalid
-	}
-	return ""
+func parseText(dst reflect.Value, s string) bool {
+	return dst.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(s)) == nil
 }
 
-func parseString(dst reflect.Value, s string) string {
+func parseString(dst reflect.Value, s string) bool {
 	dst.SetString(s)
-	return ""
+	return true
 }
 
-func parseBool(dst reflect.Value, s string) string {
+func parseBool(dst reflect.Value, s string) bool {
 	b, err := strconv.ParseBool(s)
 	if err != nil {
-		return msgBool
+		return false
 	}
 	dst.SetBool(b)
-	return ""
+	return true
 }
 
-func parseInt(dst reflect.Value, s string) string {
+func parseInt(dst reflect.Value, s string) bool {
 	n, err := strconv.ParseInt(s, 10, dst.Type().Bits())
 	if err != nil {
-		return wholeMessage(err)
+		return false
 	}
 	dst.SetInt(n)
-	return ""
+	return true
 }
 
-func parseUint(dst reflect.Value, s string) string {
+func parseUint(dst reflect.Value, s string) bool {
 	n, err := strconv.ParseUint(s, 10, dst.Type().Bits())
 	if err != nil {
-		return wholeMessage(err)
+		return false
 	}
 	dst.SetUint(n)
-	return ""
+	return true
 }
 
-func wholeMessage(err error) string {
-	if errors.Is(err, strconv.ErrRange) {
-		return msgWholeRange
-	}
-	return msgWhole
-}
-
-func parseFloat(dst reflect.Value, s string) string {
+// parseFloat rejects NaN and Inf, which ParseFloat accepts.
+func parseFloat(dst reflect.Value, s string) bool {
 	f, err := strconv.ParseFloat(s, dst.Type().Bits())
-	if errors.Is(err, strconv.ErrRange) {
-		return msgNumberRange
-	}
-	// ParseFloat accepts "NaN" and "Inf", which are not numbers a client means
-	// to send and break comparisons in validators.
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return msgNumber
+		return false
 	}
 	dst.SetFloat(f)
-	return ""
+	return true
 }
 
-// decode splits and unescapes rawQuery the same way as url.ParseQuery, but
-// sends each pair straight to its field instead of building a url.Values map.
-// Pairs that url.ParseQuery rejects, with a semicolon or a bad escape, are
-// skipped, as r.URL.Query does.
+// decode splits rawQuery like url.ParseQuery, including skipping pairs with a
+// semicolon or a bad escape, but sets fields directly instead of building a
+// url.Values map.
 func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
-	// done marks fields that take no more values: a single-value field after
-	// its first value, or any field after an error.
+	// done marks fields that take no more values.
 	var doneBuf [64]bool
 	done := doneBuf[:]
 	if len(p.fields) > len(doneBuf) {
@@ -472,11 +427,9 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 			continue
 		}
 
-		if msg := f.set(fieldByIndexAlloc(dst, f.index), value); msg != "" {
+		if !f.set(fieldByIndexAlloc(dst, f.index), value) {
 			done[i] = true
-			// The key as sent, so an untagged field reports the case the
-			// client used rather than the Go name.
-			errs = append(errs, fieldErr{field: i, err: FieldError{Field: key, Message: msg}})
+			errs = append(errs, fieldErr{field: i, err: FieldError{Field: key, Message: msgInvalid}})
 		}
 	}
 
@@ -505,7 +458,7 @@ func (p *queryPlan) fieldIndex(key string) (int, bool) {
 }
 
 // fieldByIndexAlloc is reflect.Value.FieldByIndex, but it allocates nil
-// embedded struct pointers on the way down instead of panicking.
+// embedded pointers instead of panicking.
 func fieldByIndexAlloc(v reflect.Value, index []int) reflect.Value {
 	for i, x := range index {
 		if i > 0 && v.Kind() == reflect.Pointer {
