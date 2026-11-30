@@ -84,9 +84,13 @@ func ExampleErrorHandler() {
 	}
 
 	// Output:
+	// level=INFO msg="request error" method=GET path=/items/2 status=404 error="get item 2: not found"
 	// 404 {"message":"item not found","statusCode":404}
+	// level=INFO msg="request error" method=GET path=/items/abc status=400 error="invalid path parameter \"id\": invalid value"
 	// 400 {"message":"invalid path parameter \"id\": invalid value","statusCode":400}
+	// level=INFO msg="request error" method=POST path=/items status=422 error="invalid fields: name: is required"
 	// 422 {"message":"invalid request","statusCode":422,"data":{"name":"is required"}}
+	// level=INFO msg="request error" method=POST path=/items status=400 error="invalid request body"
 	// 400 {"message":"invalid request body","statusCode":400}
 	// level=ERROR msg="request error" method=GET path=/fail status=500 error="database is down"
 	// 500 {"message":"internal server error","statusCode":500}

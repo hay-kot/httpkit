@@ -15,8 +15,9 @@ import (
 type ErrorMapper func(err error) (*ErrorBuilder, bool)
 
 type errorHandlerOpts struct {
-	mappers []ErrorMapper
-	logger  *slog.Logger
+	mappers   []ErrorMapper
+	logger    *slog.Logger
+	noBuiltin bool
 }
 
 type ErrorHandlerOptFunc func(*errorHandlerOpts)
@@ -29,8 +30,16 @@ func WithErrorMappers(mappers ...ErrorMapper) ErrorHandlerOptFunc {
 	}
 }
 
+// WithoutBuiltinRules turns off rules 2-4 of ErrorHandler, so the mappers
+// handle every error.
+func WithoutBuiltinRules() ErrorHandlerOptFunc {
+	return func(o *errorHandlerOpts) {
+		o.noBuiltin = true
+	}
+}
+
 // WithErrorLogger logs every handled error to h: at Error level for a 5xx
-// status, and at Debug level otherwise. Pass logger.Handler() for a
+// status, and at Info level otherwise. Pass logger.Handler() for a
 // *slog.Logger, or an adapter such as zerolog.NewSlogHandler.
 func WithErrorLogger(h slog.Handler) ErrorHandlerOptFunc {
 	return func(o *errorHandlerOpts) {
@@ -94,8 +103,10 @@ func ErrorHandler(opts ...ErrorHandlerOptFunc) errchain.ErrorHandler {
 }
 
 func (o *errorHandlerOpts) response(err error) *ErrorBuilder {
-	if bldr := builtinResponse(err); bldr != nil {
-		return bldr
+	if !o.noBuiltin {
+		if bldr := builtinResponse(err); bldr != nil {
+			return bldr
+		}
 	}
 
 	for _, m := range o.mappers {
@@ -281,7 +292,7 @@ func (o *errorHandlerOpts) log(r *http.Request, err error, status int) {
 		return
 	}
 
-	level := slog.LevelDebug
+	level := slog.LevelInfo
 	if status >= http.StatusInternalServerError {
 		level = slog.LevelError
 	}
