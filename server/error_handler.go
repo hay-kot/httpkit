@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -109,33 +108,151 @@ func (o *errorHandlerOpts) response(err error) *ErrorBuilder {
 }
 
 // builtinResponse applies the built-in rules in order. Each rule matches
-// anywhere in the chain with errors.As or errors.Is, so the rule order decides,
-// not the wrap order, and custom As and Is methods take part.
+// anywhere in the chain, as errors.As and errors.Is do, so the rule order
+// decides, not the wrap order, and custom As and Is methods take part.
 func builtinResponse(err error) *ErrorBuilder {
-	var (
-		tooLarge  *http.MaxBytesError
-		fields    extract.FieldErrors
-		fieldsPtr *extract.FieldErrors
-		param     *extract.ParamError
-		body      *extract.BodyError
-	)
+	var m ruleMatches
+	m.walk(err)
 
 	switch {
-	case errors.As(err, &tooLarge):
+	case m.found&foundTooLarge != 0:
 		return Err(err).Status(http.StatusRequestEntityTooLarge).Msg("request body too large")
-	case errors.As(err, &fields):
-		return fieldErrorResponse(err, fields)
-	case errors.As(err, &fieldsPtr) && fieldsPtr != nil:
-		return fieldErrorResponse(err, *fieldsPtr)
-	case errors.As(err, &param):
-		return Err(err).Status(http.StatusBadRequest).Msg(param.Error())
-	case errors.As(err, &body):
-		return Err(err).Status(http.StatusBadRequest).Msg(body.Error())
-	case errors.Is(err, extract.ErrNoBody):
+	case m.found&foundFields != 0:
+		return fieldErrorResponse(err, m.fields)
+	case m.found&foundFieldsPtr != 0 && m.fieldsPtr != nil:
+		return fieldErrorResponse(err, *m.fieldsPtr)
+	case m.found&foundParam != 0:
+		return Err(err).Status(http.StatusBadRequest).Msg(m.param.Error())
+	case m.found&foundBody != 0:
+		return Err(err).Status(http.StatusBadRequest).Msg(m.body.Error())
+	case m.noBody:
 		return Err(err).Status(http.StatusBadRequest).Msg(extract.ErrNoBody.Error())
 	}
 
 	return nil
+}
+
+const (
+	foundTooLarge = 1 << iota
+	foundFields
+	foundFieldsPtr
+	foundParam
+	foundBody
+)
+
+// ruleMatches holds, for each built-in rule, the first error in the chain
+// that errors.As would return for it. One walk fills all of them, where a
+// switch of errors.As calls walks the chain once for each rule and makes each
+// target escape to the heap.
+type ruleMatches struct {
+	found     uint8
+	noBody    bool
+	tooLarge  *http.MaxBytesError
+	fields    extract.FieldErrors
+	fieldsPtr *extract.FieldErrors
+	param     *extract.ParamError
+	body      *extract.BodyError
+}
+
+// walk visits the chain in the order errors.As does. It stops early once the
+// first rule matches, because no later rule can win then.
+func (m *ruleMatches) walk(err error) bool {
+	for err != nil {
+		m.match(err)
+		if m.found&foundTooLarge != 0 {
+			return true
+		}
+
+		switch x := err.(type) { //nolint:errorlint // this is the errors.As walk
+		case interface{ Unwrap() error }:
+			err = x.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, inner := range x.Unwrap() {
+				if inner != nil && m.walk(inner) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func (m *ruleMatches) match(err error) {
+	switch e := err.(type) { //nolint:errorlint // this is the errors.As walk
+	case *http.MaxBytesError:
+		m.setTooLarge(e)
+	case extract.FieldErrors:
+		if m.found&foundFields == 0 {
+			m.fields, m.found = e, m.found|foundFields
+		}
+	case *extract.FieldErrors:
+		if m.found&foundFieldsPtr == 0 {
+			m.fieldsPtr, m.found = e, m.found|foundFieldsPtr
+		}
+	case *extract.ParamError:
+		if m.found&foundParam == 0 {
+			m.param, m.found = e, m.found|foundParam
+		}
+	case *extract.BodyError:
+		if m.found&foundBody == 0 {
+			m.body, m.found = e, m.found|foundBody
+		}
+	}
+
+	if !m.noBody && err == extract.ErrNoBody { //nolint:errorlint // this is the errors.Is walk
+		m.noBody = true
+	}
+
+	if x, ok := err.(interface{ As(any) bool }); ok {
+		m.matchAs(x)
+	}
+	if x, ok := err.(interface{ Is(error) bool }); ok && !m.noBody && x.Is(extract.ErrNoBody) {
+		m.noBody = true
+	}
+}
+
+func (m *ruleMatches) setTooLarge(e *http.MaxBytesError) {
+	if m.found&foundTooLarge == 0 {
+		m.tooLarge, m.found = e, m.found|foundTooLarge
+	}
+}
+
+// matchAs offers each rule that has no match yet to a custom As method, as
+// errors.As does. The targets only reach the heap on this path.
+func (m *ruleMatches) matchAs(x interface{ As(any) bool }) {
+	if m.found&foundTooLarge == 0 {
+		var t *http.MaxBytesError
+		if x.As(&t) {
+			m.setTooLarge(t)
+		}
+	}
+	if m.found&foundFields == 0 {
+		var t extract.FieldErrors
+		if x.As(&t) {
+			m.fields, m.found = t, m.found|foundFields
+		}
+	}
+	if m.found&foundFieldsPtr == 0 {
+		var t *extract.FieldErrors
+		if x.As(&t) {
+			m.fieldsPtr, m.found = t, m.found|foundFieldsPtr
+		}
+	}
+	if m.found&foundParam == 0 {
+		var t *extract.ParamError
+		if x.As(&t) {
+			m.param, m.found = t, m.found|foundParam
+		}
+	}
+	if m.found&foundBody == 0 {
+		var t *extract.BodyError
+		if x.As(&t) {
+			m.body, m.found = t, m.found|foundBody
+		}
+	}
 }
 
 func fieldErrorResponse(err error, fields extract.FieldErrors) *ErrorBuilder {
