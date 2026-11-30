@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -226,15 +227,19 @@ func TestQuery_SameDepthKeys(t *testing.T) {
 	}
 }
 
-func TestQuery_FieldErrorUsesSentKey(t *testing.T) {
+func TestQuery_ErrorUsesSentKey(t *testing.T) {
 	type q struct {
 		StartTime *time.Time
 	}
 
 	_, err := Query[q](queryRequest("startTime=bad"))
-	var fe FieldErrors
-	if !errors.As(err, &fe) || fe[0].Field != "startTime" {
-		t.Errorf("got %v, want the key as sent", err)
+	var qe *QueryError
+	if !errors.As(err, &qe) || qe.Key != "startTime" {
+		t.Errorf("got %v, want a *QueryError with the key as sent", err)
+	}
+	var timeErr *time.ParseError
+	if !errors.As(err, &timeErr) {
+		t.Errorf("got %v, want the time.ParseError through Unwrap", err)
 	}
 }
 
@@ -248,28 +253,38 @@ func TestQuery_PointerType(t *testing.T) {
 	}
 }
 
-func TestQuery_FieldErrors(t *testing.T) {
-	_, err := Query[listQuery](queryRequest(
-		"since=yesterday&take=abc&ratio=NaN&archived=maybe&small=300&count=-1&addrs=10.0.0.1&addrs=nope&skip=1.5"))
-
-	var fe FieldErrors
-	if !errors.As(err, &fe) {
-		t.Fatalf("got %T %v, want FieldErrors", err, err)
+func TestQuery_ParseErrors(t *testing.T) {
+	tests := []struct {
+		query string
+		key   string
+		cause error
+	}{
+		{query: "since=yesterday", key: "since"},
+		{query: "take=abc", key: "take", cause: strconv.ErrSyntax},
+		{query: "skip=1.5", key: "skip", cause: strconv.ErrSyntax},
+		{query: "ratio=NaN", key: "ratio", cause: errNotFinite},
+		{query: "archived=maybe", key: "archived", cause: strconv.ErrSyntax},
+		{query: "small=300", key: "small", cause: strconv.ErrRange},
+		{query: "count=-1", key: "count", cause: strconv.ErrSyntax},
+		{query: "addrs=10.0.0.1&addrs=nope", key: "addrs"},
+		{query: "take=abc&skip=x", key: "take"},
 	}
 
-	// Outer fields come first, then the embedded page fields.
-	want := FieldErrors{
-		{Field: "archived", Message: msgInvalid},
-		{Field: "since", Message: msgInvalid},
-		{Field: "addrs", Message: msgInvalid},
-		{Field: "ratio", Message: msgInvalid},
-		{Field: "small", Message: msgInvalid},
-		{Field: "count", Message: msgInvalid},
-		{Field: "skip", Message: msgInvalid},
-		{Field: "take", Message: msgInvalid},
-	}
-	if !reflect.DeepEqual(fe, want) {
-		t.Errorf("got  %v\nwant %v", fe, want)
+	for _, tc := range tests {
+		t.Run(tc.query, func(t *testing.T) {
+			_, err := Query[listQuery](queryRequest(tc.query))
+
+			var qe *QueryError
+			if !errors.As(err, &qe) || qe.Key != tc.key {
+				t.Fatalf("got %v, want a *QueryError for %q", err, tc.key)
+			}
+			if want := `invalid query parameter "` + tc.key + `"`; qe.Error() != want {
+				t.Errorf("message: got %q, want %q", qe.Error(), want)
+			}
+			if qe.Err == nil || (tc.cause != nil && !errors.Is(err, tc.cause)) {
+				t.Errorf("cause: got %v, want %v", qe.Err, tc.cause)
+			}
+		})
 	}
 }
 
@@ -279,8 +294,8 @@ func TestQuery_FloatRange(t *testing.T) {
 	}
 
 	_, err := Query[q](queryRequest("f=1e300"))
-	var fe FieldErrors
-	if !errors.As(err, &fe) || fe[0].Message != msgInvalid {
+	var qe *QueryError
+	if !errors.As(err, &qe) || !errors.Is(err, strconv.ErrRange) {
 		t.Errorf("got %v, want an out-of-range float rejected", err)
 	}
 }
@@ -316,9 +331,9 @@ func TestQuery_UnsupportedTypes(t *testing.T) {
 	}
 
 	_, err := Query[withMap](queryRequest(""))
-	var fe FieldErrors
-	if errors.As(err, &fe) {
-		t.Errorf("got FieldErrors %v, want a plain error for a bad type", fe)
+	var qe *QueryError
+	if errors.As(err, &qe) {
+		t.Errorf("got %v, want a plain error for a bad type", qe)
 	}
 }
 
@@ -326,22 +341,24 @@ type validatedQuery struct {
 	Take int `query:"take"`
 }
 
+var errTakeTooLarge = errors.New("take must be at most 10")
+
 func (q validatedQuery) Validate() error {
 	if q.Take > 10 {
-		return FieldErrors{{Field: "take", Message: "must be at most 10"}}
+		return errTakeTooLarge
 	}
 	return nil
 }
 
 func TestQuery_Validator(t *testing.T) {
 	_, err := Query[validatedQuery](queryRequest("take=11"))
-	var fe FieldErrors
-	if !errors.As(err, &fe) || fe[0].Message != "must be at most 10" {
+	if !errors.Is(err, errTakeTooLarge) {
 		t.Errorf("got %v, want the Validate error", err)
 	}
 
 	_, err = Query[validatedQuery](queryRequest("take=x"))
-	if !errors.As(err, &fe) || fe[0].Message != msgInvalid {
+	var qe *QueryError
+	if !errors.As(err, &qe) || errors.Is(err, errTakeTooLarge) {
 		t.Errorf("got %v, want the parse error without Validate", err)
 	}
 }

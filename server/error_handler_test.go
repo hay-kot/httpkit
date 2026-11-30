@@ -87,6 +87,12 @@ func TestErrorHandler_BuiltInRules(t *testing.T) {
 			wantMsg:    `invalid path parameter "id": invalid value`,
 		},
 		{
+			name:       "query error",
+			err:        &extract.QueryError{Key: "take", Err: errors.New("secret")},
+			wantStatus: http.StatusBadRequest,
+			wantMsg:    `invalid query parameter "take"`,
+		},
+		{
 			name:       "body error",
 			err:        &extract.BodyError{Err: errors.New("unexpected EOF")},
 			wantStatus: http.StatusBadRequest,

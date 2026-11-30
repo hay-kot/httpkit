@@ -85,7 +85,7 @@ func BenchmarkQuery_Empty(b *testing.B) {
 	benchQuery[benchSearch](b, "")
 }
 
-func BenchmarkQuery_FieldErrors(b *testing.B) {
+func BenchmarkQuery_ParseError(b *testing.B) {
 	r := queryRequest("skip=x&take=y&archived=maybe&collections=nope")
 
 	b.ReportAllocs()

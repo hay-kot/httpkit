@@ -2,6 +2,7 @@ package extract
 
 import (
 	"encoding"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -12,6 +13,21 @@ import (
 	"strings"
 	"sync"
 )
+
+// QueryError is a query parameter that does not parse. Unwrap returns the
+// parse error.
+type QueryError struct {
+	Key string
+	Err error
+}
+
+func (e *QueryError) Error() string {
+	return "invalid query parameter " + strconv.Quote(e.Key)
+}
+
+func (e *QueryError) Unwrap() error {
+	return e.Err
+}
 
 // Query decodes the URL query string into a T, then validates it like Body.
 // T must be a struct or a pointer to a struct.
@@ -26,7 +42,7 @@ import (
 // other fields take the first. An empty value is treated as absent.
 //
 // Errors:
-//   - FieldErrors when values do not parse, with Message "invalid value".
+//   - *QueryError for the first value that does not parse.
 //   - The validation error, unchanged.
 //   - A plain error when T cannot be decoded, such as a map or []byte field,
 //     or two fields with one key.
@@ -51,8 +67,8 @@ func Query[T any](r *http.Request) (T, error) {
 	return v, validate(&v)
 }
 
-// A parseFunc parses s into dst, which is addressable, and reports success.
-type parseFunc func(dst reflect.Value, s string) bool
+// A parseFunc parses s into dst, which is addressable.
+type parseFunc func(dst reflect.Value, s string) error
 
 type queryField struct {
 	key   string
@@ -268,13 +284,13 @@ func fieldSetter(t reflect.Type) (set parseFunc, multi, ok bool) {
 		if !ok {
 			return nil, false, false
 		}
-		return func(dst reflect.Value, s string) bool {
+		return func(dst reflect.Value, s string) error {
 			ptr := reflect.New(elem)
-			if !parse(ptr.Elem(), s) {
-				return false
+			if err := parse(ptr.Elem(), s); err != nil {
+				return err
 			}
 			dst.Set(ptr)
-			return true
+			return nil
 		}, false, true
 
 	case reflect.Slice:
@@ -286,18 +302,18 @@ func fieldSetter(t reflect.Type) (set parseFunc, multi, ok bool) {
 		if !ok {
 			return nil, false, false
 		}
-		return func(dst reflect.Value, s string) bool {
+		return func(dst reflect.Value, s string) error {
 			n := dst.Len()
 			if n == dst.Cap() {
 				// Query lists are short; start at 4 to skip growing via 1 and 2.
 				dst.Grow(max(n, 4))
 			}
 			dst.SetLen(n + 1)
-			if !parse(dst.Index(n), s) {
+			if err := parse(dst.Index(n), s); err != nil {
 				dst.SetLen(n)
-				return false
+				return err
 			}
-			return true
+			return nil
 		}, true, true
 
 	default:
@@ -332,52 +348,55 @@ func scalarParser(t reflect.Type) (parseFunc, bool) {
 	}
 }
 
-const msgInvalid = "invalid value"
+var errNotFinite = errors.New("not a finite number")
 
-func parseText(dst reflect.Value, s string) bool {
-	return dst.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(s)) == nil
+func parseText(dst reflect.Value, s string) error {
+	return dst.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(s))
 }
 
-func parseString(dst reflect.Value, s string) bool {
+func parseString(dst reflect.Value, s string) error {
 	dst.SetString(s)
-	return true
+	return nil
 }
 
-func parseBool(dst reflect.Value, s string) bool {
+func parseBool(dst reflect.Value, s string) error {
 	b, err := strconv.ParseBool(s)
 	if err != nil {
-		return false
+		return err
 	}
 	dst.SetBool(b)
-	return true
+	return nil
 }
 
-func parseInt(dst reflect.Value, s string) bool {
+func parseInt(dst reflect.Value, s string) error {
 	n, err := strconv.ParseInt(s, 10, dst.Type().Bits())
 	if err != nil {
-		return false
+		return err
 	}
 	dst.SetInt(n)
-	return true
+	return nil
 }
 
-func parseUint(dst reflect.Value, s string) bool {
+func parseUint(dst reflect.Value, s string) error {
 	n, err := strconv.ParseUint(s, 10, dst.Type().Bits())
 	if err != nil {
-		return false
+		return err
 	}
 	dst.SetUint(n)
-	return true
+	return nil
 }
 
 // parseFloat rejects NaN and Inf, which ParseFloat accepts.
-func parseFloat(dst reflect.Value, s string) bool {
+func parseFloat(dst reflect.Value, s string) error {
 	f, err := strconv.ParseFloat(s, dst.Type().Bits())
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return false
+	if err != nil {
+		return err
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return errNotFinite
 	}
 	dst.SetFloat(f)
-	return true
+	return nil
 }
 
 // decode splits rawQuery like url.ParseQuery, including skipping pairs with a
@@ -391,11 +410,6 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 		done = make([]bool, len(p.fields))
 	}
 
-	type fieldErr struct {
-		field int
-		err   FieldError
-	}
-	var errs []fieldErr
 	for rawQuery != "" {
 		var pair string
 		pair, rawQuery, _ = strings.Cut(rawQuery, "&")
@@ -427,22 +441,12 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 			continue
 		}
 
-		if !f.set(fieldByIndexAlloc(dst, f.index), value) {
-			done[i] = true
-			errs = append(errs, fieldErr{field: i, err: FieldError{Field: key, Message: msgInvalid}})
+		if err := f.set(fieldByIndexAlloc(dst, f.index), value); err != nil {
+			return &QueryError{Key: key, Err: err}
 		}
 	}
 
-	if len(errs) == 0 {
-		return nil
-	}
-
-	slices.SortFunc(errs, func(a, b fieldErr) int { return a.field - b.field })
-	out := make(FieldErrors, len(errs))
-	for i, e := range errs {
-		out[i] = e.err
-	}
-	return out
+	return nil
 }
 
 func (p *queryPlan) fieldIndex(key string) (int, bool) {

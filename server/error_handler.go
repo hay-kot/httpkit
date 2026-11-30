@@ -116,13 +116,17 @@ var defaultMappers = []ErrorMapper{RequestErrorMapper}
 // RequestErrorMapper handles errors from reading the request:
 //
 //   - *http.MaxBytesError: 413.
-//   - *extract.ParamError, *extract.BodyError, extract.ErrNoBody: 400.
+//   - *extract.ParamError, *extract.QueryError, *extract.BodyError,
+//     extract.ErrNoBody: 400.
 func RequestErrorMapper(err error) (*ErrorBuilder, bool) {
 	if _, ok := as[*http.MaxBytesError](err); ok {
 		return Err(err).Status(http.StatusRequestEntityTooLarge).Msg("request body too large"), true
 	}
 	if param, ok := as[*extract.ParamError](err); ok {
 		return Err(err).Status(http.StatusBadRequest).Msg(param.Error()), true
+	}
+	if query, ok := as[*extract.QueryError](err); ok {
+		return Err(err).Status(http.StatusBadRequest).Msg(query.Error()), true
 	}
 	if body, ok := as[*extract.BodyError](err); ok {
 		return Err(err).Status(http.StatusBadRequest).Msg(body.Error()), true
