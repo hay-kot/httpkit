@@ -64,7 +64,7 @@ func Query[T any](r *http.Request) (T, error) {
 		return v, err
 	}
 
-	return v, validate(&v)
+	return v, validate(rv.Addr().Interface())
 }
 
 // A parseFunc parses s into dst, which is addressable.
