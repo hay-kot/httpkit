@@ -16,13 +16,19 @@ import (
 
 var errNotFound = errors.New("not found")
 
+// fieldErrors stands in for a validation library's error type, such as
+// criterio.FieldErrors.
+type fieldErrors map[string]string
+
+func (fe fieldErrors) Error() string { return "validation failed" }
+
 type createItem struct {
 	Name string `json:"name"`
 }
 
 func (c createItem) Validate() error {
 	if c.Name == "" {
-		return extract.FieldErrors{{Field: "name", Message: "is required"}}
+		return fieldErrors{"name": "is required"}
 	}
 	return nil
 }
@@ -37,6 +43,14 @@ func ExampleErrorHandler() {
 		},
 	})
 
+	validation := func(err error) (*server.ErrorBuilder, bool) {
+		var fe fieldErrors
+		if !errors.As(err, &fe) {
+			return nil, false
+		}
+		return server.Err(err).Status(http.StatusUnprocessableEntity).Msg("invalid request").Data(fe), true
+	}
+
 	notFound := func(err error) (*server.ErrorBuilder, bool) {
 		if !errors.Is(err, errNotFound) {
 			return nil, false
@@ -45,7 +59,7 @@ func ExampleErrorHandler() {
 	}
 
 	chain := errchain.New(server.ErrorHandler(
-		server.WithErrorMappers(notFound, server.DefaultErrorMapper),
+		server.WithErrorMappers(validation, notFound, server.RequestErrorMapper),
 		server.WithErrorLogger(logs),
 	))
 
@@ -88,7 +102,7 @@ func ExampleErrorHandler() {
 	// 404 {"message":"item not found","statusCode":404}
 	// level=INFO msg="request error" method=GET path=/items/abc status=400 error="invalid path parameter \"id\": invalid value"
 	// 400 {"message":"invalid path parameter \"id\": invalid value","statusCode":400}
-	// level=INFO msg="request error" method=POST path=/items status=422 error="invalid fields: name: is required"
+	// level=INFO msg="request error" method=POST path=/items status=422 error="validation failed"
 	// 422 {"message":"invalid request","statusCode":422,"data":{"name":"is required"}}
 	// level=INFO msg="request error" method=POST path=/items status=400 error="invalid request body"
 	// 400 {"message":"invalid request body","statusCode":400}

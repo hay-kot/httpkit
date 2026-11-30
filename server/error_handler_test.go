@@ -81,13 +81,6 @@ func TestErrorHandler_BuiltInRules(t *testing.T) {
 			wantMsg:    "request body too large",
 		},
 		{
-			name:       "field errors",
-			err:        extract.FieldErrors{{Field: "name", Message: "is required"}, {Field: "count", Message: "must be a number"}},
-			wantStatus: http.StatusUnprocessableEntity,
-			wantMsg:    "invalid request",
-			wantData:   map[string]any{"name": "is required", "count": "must be a number"},
-		},
-		{
 			name:       "param error",
 			err:        &extract.ParamError{Key: "id", Msg: "invalid value", Err: errors.New("secret")},
 			wantStatus: http.StatusBadRequest,
@@ -179,19 +172,19 @@ func TestErrorHandler_MapperOrder(t *testing.T) {
 	}
 	noBody := func(http.ResponseWriter, *http.Request) error { return extract.ErrNoBody }
 
-	rec, _ := runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(teapot, DefaultErrorMapper)}, noBody)
+	rec, _ := runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(teapot, RequestErrorMapper)}, noBody)
 	if rec.Code != http.StatusTeapot {
 		t.Errorf("app mapper first: got %d, want %d", rec.Code, http.StatusTeapot)
 	}
 
-	rec, _ = runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(DefaultErrorMapper, teapot)}, noBody)
+	rec, _ = runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers(RequestErrorMapper, teapot)}, noBody)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("default first: got %d, want %d", rec.Code, http.StatusBadRequest)
 	}
 
 	rec, _ = runErrorHandler(t, []ErrorHandlerOptFunc{WithErrorMappers()}, noBody)
 	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("empty list: got %d, want 500 without DefaultErrorMapper", rec.Code)
+		t.Errorf("empty list: got %d, want 500 without RequestErrorMapper", rec.Code)
 	}
 }
 
@@ -353,37 +346,6 @@ func TestErrorHandler_NilBuilderMapperSkipped(t *testing.T) {
 	}
 }
 
-func TestErrorHandler_FieldErrorsVariants(t *testing.T) {
-	unsetRequestIDFunc()
-
-	dup := extract.FieldErrors{{Field: "name", Message: "is required"}, {Field: "name", Message: "must be short"}}
-
-	tests := []struct {
-		name string
-		err  error
-	}{
-		{name: "value", err: dup},
-		{name: "pointer", err: &dup},
-		{name: "wrapped pointer", err: fmt.Errorf("validate: %w", &dup)},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			rec, _ := runErrorHandler(t, nil, func(http.ResponseWriter, *http.Request) error {
-				return tc.err
-			})
-
-			if rec.Code != http.StatusUnprocessableEntity {
-				t.Fatalf("status: got %d, want 422", rec.Code)
-			}
-			want := map[string]any{"name": "is required; must be short"}
-			if body := decodeErrorResp(t, rec); !reflect.DeepEqual(body.Data, want) {
-				t.Errorf("data: got %#v, want %#v", body.Data, want)
-			}
-		})
-	}
-}
-
 func TestErrorHandler_LogRecord(t *testing.T) {
 	SetRequestIDFunc(func(context.Context) string { return "req-1" })
 	t.Cleanup(unsetRequestIDFunc)
@@ -412,10 +374,10 @@ func TestErrorHandler_JoinedErrors(t *testing.T) {
 	unsetRequestIDFunc()
 
 	rec, _ := runErrorHandler(t, nil, func(http.ResponseWriter, *http.Request) error {
-		return fmt.Errorf("wrap: %w", errors.Join(errors.New("other"), extract.FieldErrors{{Field: "a", Message: "bad"}}))
+		return fmt.Errorf("wrap: %w", errors.Join(errors.New("other"), &extract.BodyError{Err: errors.New("syntax")}))
 	})
 
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Errorf("status: got %d, want 422 from the FieldErrors inside errors.Join", rec.Code)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status: got %d, want 400 from the BodyError inside errors.Join", rec.Code)
 	}
 }
