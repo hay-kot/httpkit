@@ -41,6 +41,8 @@ func (e *QueryError) Unwrap() error {
 // pointers and slices of these. A slice takes every value of a repeated key;
 // other fields take the first. An empty value is treated as absent.
 //
+// A QueryUnmarshaler field decodes itself.
+//
 // Errors:
 //   - *QueryError for the first value that does not parse.
 //   - The validation error, unchanged.
@@ -67,6 +69,19 @@ func Query[T any](r *http.Request) (T, error) {
 	return v, validate(rv.Addr().Interface())
 }
 
+// QueryUnmarshaler is implemented by types that decode themselves from every
+// value of their key, such as comma-separated lists or presence flags. Query
+// prefers it over encoding.TextUnmarshaler.
+//
+// UnmarshalQuery gets the values in client order, including empty values. It
+// is not called when the key is absent. An error becomes a *QueryError.
+//
+// A slice of a QueryUnmarshaler is not a valid field. A method promoted from
+// an embedded field counts, as in encoding/json.
+type QueryUnmarshaler interface {
+	UnmarshalQuery(values []string) error
+}
+
 // A parseFunc parses s into dst, which is addressable.
 type parseFunc func(dst reflect.Value, s string) error
 
@@ -76,6 +91,8 @@ type queryField struct {
 	index []int
 	multi bool // takes every value of its key
 	set   parseFunc
+	// unmarshal is set for QueryUnmarshaler fields.
+	unmarshal func(dst reflect.Value, vals []string) error
 }
 
 type queryPlan struct {
@@ -165,7 +182,7 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 					continue
 				}
 
-				set, multi, ok := fieldSetter(sf.Type)
+				f, ok := fieldDecoder(sf.Type)
 				if !ok {
 					return nil, fmt.Errorf("field %s: unsupported type %s", sf.Name, sf.Type)
 				}
@@ -175,7 +192,7 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 					name = sf.Name
 				}
 				cands = append(cands, queryCandidate{
-					field:  queryField{key: name, fold: fold, index: index, multi: multi, set: set},
+					field:  queryField{key: name, fold: fold, index: index, multi: f.multi, set: f.set, unmarshal: f.unmarshal},
 					name:   sf.Name,
 					tagged: !fold,
 				})
@@ -269,7 +286,42 @@ func isEmbeddedStruct(sf reflect.StructField) bool {
 		}
 		t = t.Elem()
 	}
-	return t.Kind() == reflect.Struct && !isTextUnmarshaler(t)
+	return t.Kind() == reflect.Struct && !isTextUnmarshaler(t) && !isQueryUnmarshaler(t)
+}
+
+var queryUnmarshalerType = reflect.TypeOf((*QueryUnmarshaler)(nil)).Elem()
+
+func isQueryUnmarshaler(t reflect.Type) bool {
+	return reflect.PointerTo(t).Implements(queryUnmarshalerType)
+}
+
+func unmarshalQuery(dst reflect.Value, vals []string) error {
+	return dst.Addr().Interface().(QueryUnmarshaler).UnmarshalQuery(vals)
+}
+
+func fieldDecoder(t reflect.Type) (queryField, bool) {
+	if isQueryUnmarshaler(t) {
+		return queryField{multi: true, unmarshal: unmarshalQuery}, true
+	}
+
+	if t.Kind() == reflect.Pointer && isQueryUnmarshaler(t.Elem()) {
+		elem := t.Elem()
+		return queryField{multi: true, unmarshal: func(dst reflect.Value, vals []string) error {
+			ptr := reflect.New(elem)
+			if err := unmarshalQuery(ptr.Elem(), vals); err != nil {
+				return err
+			}
+			dst.Set(ptr)
+			return nil
+		}}, true
+	}
+
+	if t.Kind() == reflect.Slice && isQueryUnmarshaler(t.Elem()) {
+		return queryField{}, false
+	}
+
+	set, multi, ok := fieldSetter(t)
+	return queryField{multi: multi, set: set}, ok
 }
 
 func fieldSetter(t reflect.Type) (set parseFunc, multi, ok bool) {
@@ -410,6 +462,14 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 		done = make([]bool, len(p.fields))
 	}
 
+	// QueryUnmarshaler fields need all values at once, so they decode after
+	// the loop.
+	type collected struct {
+		key  string
+		vals []string
+	}
+	var pending map[int]*collected
+
 	for rawQuery != "" {
 		var pair string
 		pair, rawQuery, _ = strings.Cut(rawQuery, "&")
@@ -434,6 +494,19 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 		}
 
 		f := &p.fields[i]
+		if f.unmarshal != nil {
+			if pending == nil {
+				pending = map[int]*collected{}
+			}
+			c, ok := pending[i]
+			if !ok {
+				c = &collected{key: key}
+				pending[i] = c
+			}
+			c.vals = append(c.vals, value)
+			continue
+		}
+
 		if !f.multi {
 			done[i] = true
 		}
@@ -443,6 +516,23 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 
 		if err := f.set(fieldByIndexAlloc(dst, f.index), value); err != nil {
 			return &QueryError{Key: key, Err: err}
+		}
+	}
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	order := make([]int, 0, len(pending))
+	for i := range pending {
+		order = append(order, i)
+	}
+	slices.Sort(order)
+
+	for _, i := range order {
+		f, c := &p.fields[i], pending[i]
+		if err := f.unmarshal(fieldByIndexAlloc(dst, f.index), c.vals); err != nil {
+			return &QueryError{Key: c.key, Err: err}
 		}
 	}
 
