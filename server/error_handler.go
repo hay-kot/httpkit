@@ -118,24 +118,27 @@ var defaultMappers = []ErrorMapper{RequestErrorMapper}
 //   - *http.MaxBytesError: 413.
 //   - *extract.ParamError, *extract.BodyError, extract.ErrNoBody: 400.
 func RequestErrorMapper(err error) (*ErrorBuilder, bool) {
-	var (
-		tooLarge *http.MaxBytesError
-		param    *extract.ParamError
-		body     *extract.BodyError
-	)
-
-	switch {
-	case errors.As(err, &tooLarge):
+	if _, ok := as[*http.MaxBytesError](err); ok {
 		return Err(err).Status(http.StatusRequestEntityTooLarge).Msg("request body too large"), true
-	case errors.As(err, &param):
+	}
+	if param, ok := as[*extract.ParamError](err); ok {
 		return Err(err).Status(http.StatusBadRequest).Msg(param.Error()), true
-	case errors.As(err, &body):
+	}
+	if body, ok := as[*extract.BodyError](err); ok {
 		return Err(err).Status(http.StatusBadRequest).Msg(body.Error()), true
-	case errors.Is(err, extract.ErrNoBody):
+	}
+	if errors.Is(err, extract.ErrNoBody) {
 		return Err(err).Status(http.StatusBadRequest).Msg(extract.ErrNoBody.Error()), true
 	}
-
 	return nil, false
+}
+
+// as is errors.AsType from Go 1.26. Its target reaches the heap only when as
+// runs, so a check that does not run does not allocate.
+func as[T error](err error) (T, bool) {
+	var target T
+	ok := errors.As(err, &target)
+	return target, ok
 }
 
 var fallbackErrorBody = []byte(`{"message":"internal server error","statusCode":500}`)
