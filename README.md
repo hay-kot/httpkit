@@ -16,6 +16,12 @@ It also includes some useful helpers when working with HTTP requests and respons
 - Decode JSON (Strict and Non-Strict)
 - Signal Shutdown error
 
+### extract
+
+The extract package reads typed values out of a request with typed errors that an error middleware can map to status codes.
+
+- Path parameters: `Path`, `PathInt`, and `PathAs` with any parse func (for example `uuid.Parse`)
+
 ### errchain
 
 The errchain package provides a simple way to handle errors in a chain of handler functions using a custom http.Handler interface that returns an error.
