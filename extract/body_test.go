@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -34,7 +33,7 @@ func TestBody_Errors(t *testing.T) {
 	tests := []struct {
 		name       string
 		body       string
-		wantFields FieldErrors
+		wantErr    error
 		wantBody   bool
 		wantNoBody bool
 	}{
@@ -51,7 +50,7 @@ func TestBody_Errors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Body[item](jsonRequest(tc.body))
-			assertBodyErr(t, err, tc.wantFields, tc.wantBody, tc.wantNoBody)
+			assertBodyErr(t, err, tc.wantErr, tc.wantBody, tc.wantNoBody)
 		})
 	}
 }
@@ -123,7 +122,7 @@ func TestBody_PointerType(t *testing.T) {
 	}
 
 	_, err = Body[*ptrChecked](jsonRequest(`{}`))
-	assertBodyErr(t, err, FieldErrors{{Field: "name", Message: "is required"}}, false, false)
+	assertBodyErr(t, err, errNameRequired, false, false)
 }
 
 func TestBody_MaxBytes(t *testing.T) {
@@ -167,7 +166,7 @@ type ptrChecked struct {
 
 func (p *ptrChecked) Validate() error {
 	if p.Name == "" {
-		return FieldErrors{{Field: "name", Message: "is required"}}
+		return errNameRequired
 	}
 	return nil
 }
@@ -178,7 +177,7 @@ func TestBody_Validator(t *testing.T) {
 	}
 
 	_, err := Body[ptrChecked](jsonRequest(`{}`))
-	assertBodyErr(t, err, FieldErrors{{Field: "name", Message: "is required"}}, false, false)
+	assertBodyErr(t, err, errNameRequired, false, false)
 
 	if _, err := Body[selfChecked](jsonRequest(`{"name":"ok"}`)); err != nil {
 		t.Errorf("valid body: unexpected error %v", err)
@@ -209,14 +208,7 @@ func TestSetValidator(t *testing.T) {
 	}
 }
 
-func TestFieldErrors_Error(t *testing.T) {
-	fe := FieldErrors{{Field: "a", Message: "is required"}, {Field: "b", Message: "must be text"}}
-	if want := "invalid fields: a: is required; b: must be text"; fe.Error() != want {
-		t.Errorf("got %q, want %q", fe.Error(), want)
-	}
-}
-
-func assertBodyErr(t *testing.T, err error, wantFields FieldErrors, wantBody, wantNoBody bool) {
+func assertBodyErr(t *testing.T, err, wantErr error, wantBody, wantNoBody bool) {
 	t.Helper()
 
 	switch {
@@ -233,12 +225,8 @@ func assertBodyErr(t *testing.T, err error, wantFields FieldErrors, wantBody, wa
 			t.Error("BodyError must wrap the decoder error")
 		}
 	default:
-		var fe FieldErrors
-		if !errors.As(err, &fe) {
-			t.Fatalf("got %T %v, want FieldErrors", err, err)
-		}
-		if !reflect.DeepEqual(fe, wantFields) {
-			t.Errorf("got %+v, want %+v", fe, wantFields)
+		if !errors.Is(err, wantErr) {
+			t.Errorf("got %v, want %v", err, wantErr)
 		}
 	}
 }

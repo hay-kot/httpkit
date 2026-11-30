@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"strings"
 )
 
 // ErrNoBody is returned when the request has no body.
@@ -24,23 +23,6 @@ func (e *BodyError) Error() string {
 
 func (e *BodyError) Unwrap() error {
 	return e.Err
-}
-
-// FieldError is a problem with one field of the request.
-type FieldError struct {
-	Field   string `json:"field"`
-	Message string `json:"message"`
-}
-
-// FieldErrors is a list of field problems.
-type FieldErrors []FieldError
-
-func (fe FieldErrors) Error() string {
-	parts := make([]string, len(fe))
-	for i, f := range fe {
-		parts[i] = f.Field + ": " + f.Message
-	}
-	return "invalid fields: " + strings.Join(parts, "; ")
 }
 
 // Validator is implemented by request types that check themselves.
