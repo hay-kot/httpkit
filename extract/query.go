@@ -1,0 +1,477 @@
+package extract
+
+import (
+	"encoding"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// QueryError is a query parameter that does not parse. Unwrap returns the
+// parse error.
+type QueryError struct {
+	Key string
+	Err error
+}
+
+func (e *QueryError) Error() string {
+	return "invalid query parameter " + strconv.Quote(e.Key)
+}
+
+func (e *QueryError) Unwrap() error {
+	return e.Err
+}
+
+// Query decodes the URL query string into a T, then validates it like Body.
+// T must be a struct or a pointer to a struct.
+//
+// A field reads the key in its `query` tag, or its Go name matched without
+// regard to case. `query:"-"` skips a field. Embedded struct fields are read
+// as outer fields; the shallowest field wins a key, and at the same depth a
+// tagged field wins.
+//
+// Fields can be strings, bools, numbers, encoding.TextUnmarshaler types, and
+// pointers and slices of these. A slice takes every value of a repeated key;
+// other fields take the first. An empty value is treated as absent.
+//
+// Errors:
+//   - *QueryError for the first value that does not parse.
+//   - The validation error, unchanged.
+//   - A plain error when T cannot be decoded, such as a map or []byte field,
+//     or two fields with one key.
+func Query[T any](r *http.Request) (T, error) {
+	var v T
+
+	rv := reflect.ValueOf(&v).Elem()
+	if rv.Kind() == reflect.Pointer {
+		rv.Set(reflect.New(rv.Type().Elem()))
+		rv = rv.Elem()
+	}
+
+	plan, err := queryPlanFor(rv.Type())
+	if err != nil {
+		return v, err
+	}
+
+	if err := plan.decode(rv, r.URL.RawQuery); err != nil {
+		return v, err
+	}
+
+	return v, validate(rv.Addr().Interface())
+}
+
+// A parseFunc parses s into dst, which is addressable.
+type parseFunc func(dst reflect.Value, s string) error
+
+type queryField struct {
+	key   string
+	fold  bool // key is a Go name, matched without regard to case
+	index []int
+	multi bool // takes every value of its key
+	set   parseFunc
+}
+
+type queryPlan struct {
+	fields []queryField
+	byKey  map[string]int
+	folded []int
+}
+
+var queryPlans sync.Map // reflect.Type -> queryPlanResult
+
+type queryPlanResult struct {
+	plan *queryPlan
+	err  error
+}
+
+func queryPlanFor(t reflect.Type) (*queryPlan, error) {
+	if cached, ok := queryPlans.Load(t); ok {
+		res := cached.(queryPlanResult)
+		return res.plan, res.err
+	}
+
+	plan, err := buildQueryPlan(t)
+	queryPlans.Store(t, queryPlanResult{plan: plan, err: err})
+	return plan, err
+}
+
+func buildQueryPlan(t reflect.Type) (*queryPlan, error) {
+	if t.Kind() != reflect.Struct {
+		return nil, fmt.Errorf("extract: Query needs a struct type, got %s", t)
+	}
+
+	plan, err := planFields(t)
+	if err != nil {
+		return nil, fmt.Errorf("extract: Query type %s: %w", t, err)
+	}
+	return plan, nil
+}
+
+type queryCandidate struct {
+	field  queryField
+	name   string // Go field name, for errors
+	tagged bool
+}
+
+type embeddedStruct struct {
+	typ   reflect.Type
+	index []int
+}
+
+// planFields reads t one embedding depth at a time, like encoding/json, so a
+// shallower field wins a key. Keys compare without regard to case, because an
+// untagged field matches any case of its name.
+func planFields(t reflect.Type) (*queryPlan, error) {
+	plan := &queryPlan{byKey: map[string]int{}}
+	taken := map[string]bool{}
+	visited := map[reflect.Type]bool{t: true}
+	level := []embeddedStruct{{typ: t}}
+
+	for len(level) > 0 {
+		var next []embeddedStruct
+		var cands []queryCandidate
+
+		for _, e := range level {
+			for i := 0; i < e.typ.NumField(); i++ {
+				sf := e.typ.Field(i)
+				index := appendIndex(e.index, i)
+
+				tag, tagged := sf.Tag.Lookup("query")
+				name, _, _ := strings.Cut(tag, ",")
+				if name == "-" {
+					continue
+				}
+
+				if sf.Anonymous && name == "" && isEmbeddedStruct(sf) {
+					et := sf.Type
+					if et.Kind() == reflect.Pointer {
+						et = et.Elem()
+					}
+					if !visited[et] {
+						visited[et] = true
+						next = append(next, embeddedStruct{typ: et, index: index})
+					}
+					continue
+				}
+
+				if !sf.IsExported() {
+					continue
+				}
+
+				set, multi, ok := fieldSetter(sf.Type)
+				if !ok {
+					return nil, fmt.Errorf("field %s: unsupported type %s", sf.Name, sf.Type)
+				}
+
+				fold := !tagged || name == ""
+				if fold {
+					name = sf.Name
+				}
+				cands = append(cands, queryCandidate{
+					field:  queryField{key: name, fold: fold, index: index, multi: multi, set: set},
+					name:   sf.Name,
+					tagged: !fold,
+				})
+			}
+		}
+
+		won, err := resolveDepth(cands, taken)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range won {
+			plan.byKey[f.key] = len(plan.fields)
+			if f.fold {
+				plan.folded = append(plan.folded, len(plan.fields))
+			}
+			plan.fields = append(plan.fields, f)
+		}
+
+		level = next
+	}
+
+	return plan, nil
+}
+
+// resolveDepth picks the fields of one depth that get a key. At the same depth
+// a tagged field wins, and any other tie is an error.
+func resolveDepth(cands []queryCandidate, taken map[string]bool) ([]queryField, error) {
+	groups := map[string][]int{}
+	var order []string
+	for i, c := range cands {
+		k := strings.ToLower(c.field.key)
+		if taken[k] {
+			continue
+		}
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], i)
+	}
+
+	won := make([]queryField, 0, len(order))
+	for _, k := range order {
+		winner, err := pickCandidate(cands, groups[k])
+		if err != nil {
+			return nil, err
+		}
+		taken[k] = true
+		won = append(won, cands[winner].field)
+	}
+
+	slices.SortStableFunc(won, func(a, b queryField) int {
+		return slices.Compare(a.index, b.index)
+	})
+	return won, nil
+}
+
+func pickCandidate(cands []queryCandidate, group []int) (int, error) {
+	if len(group) == 1 {
+		return group[0], nil
+	}
+
+	var tagged []int
+	for _, i := range group {
+		if cands[i].tagged {
+			tagged = append(tagged, i)
+		}
+	}
+	if len(tagged) == 1 {
+		return tagged[0], nil
+	}
+
+	a, b := cands[group[0]], cands[group[1]]
+	return 0, fmt.Errorf("fields %s and %s both read the key %q", a.name, b.name, a.field.key)
+}
+
+func appendIndex(index []int, i int) []int {
+	out := make([]int, len(index)+1)
+	copy(out, index)
+	out[len(index)] = i
+	return out
+}
+
+// isEmbeddedStruct reports whether Query reads an anonymous field's fields as
+// its own. reflect cannot allocate an unexported embedded pointer, so it is
+// skipped.
+func isEmbeddedStruct(sf reflect.StructField) bool {
+	t := sf.Type
+	if t.Kind() == reflect.Pointer {
+		if !sf.IsExported() {
+			return false
+		}
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct && !isTextUnmarshaler(t)
+}
+
+func fieldSetter(t reflect.Type) (set parseFunc, multi, ok bool) {
+	if parse, ok := scalarParser(t); ok {
+		return parse, false, true
+	}
+
+	switch t.Kind() {
+	case reflect.Pointer:
+		elem := t.Elem()
+		parse, ok := scalarParser(elem)
+		if !ok {
+			return nil, false, false
+		}
+		return func(dst reflect.Value, s string) error {
+			ptr := reflect.New(elem)
+			if err := parse(ptr.Elem(), s); err != nil {
+				return err
+			}
+			dst.Set(ptr)
+			return nil
+		}, false, true
+
+	case reflect.Slice:
+		// []byte has no single query form: raw text, base64 or numbers.
+		if t.Elem().Kind() == reflect.Uint8 {
+			return nil, false, false
+		}
+		parse, ok := scalarParser(t.Elem())
+		if !ok {
+			return nil, false, false
+		}
+		return func(dst reflect.Value, s string) error {
+			n := dst.Len()
+			if n == dst.Cap() {
+				// Query lists are short; start at 4 to skip growing via 1 and 2.
+				dst.Grow(max(n, 4))
+			}
+			dst.SetLen(n + 1)
+			if err := parse(dst.Index(n), s); err != nil {
+				dst.SetLen(n)
+				return err
+			}
+			return nil
+		}, true, true
+
+	default:
+		return nil, false, false
+	}
+}
+
+var textUnmarshaler = reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()
+
+func isTextUnmarshaler(t reflect.Type) bool {
+	return reflect.PointerTo(t).Implements(textUnmarshaler)
+}
+
+func scalarParser(t reflect.Type) (parseFunc, bool) {
+	if isTextUnmarshaler(t) {
+		return parseText, true
+	}
+
+	switch t.Kind() {
+	case reflect.String:
+		return parseString, true
+	case reflect.Bool:
+		return parseBool, true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return parseInt, true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return parseUint, true
+	case reflect.Float32, reflect.Float64:
+		return parseFloat, true
+	default:
+		return nil, false
+	}
+}
+
+var errNotFinite = errors.New("not a finite number")
+
+func parseText(dst reflect.Value, s string) error {
+	return dst.Addr().Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(s))
+}
+
+func parseString(dst reflect.Value, s string) error {
+	dst.SetString(s)
+	return nil
+}
+
+func parseBool(dst reflect.Value, s string) error {
+	b, err := strconv.ParseBool(s)
+	if err != nil {
+		return err
+	}
+	dst.SetBool(b)
+	return nil
+}
+
+func parseInt(dst reflect.Value, s string) error {
+	n, err := strconv.ParseInt(s, 10, dst.Type().Bits())
+	if err != nil {
+		return err
+	}
+	dst.SetInt(n)
+	return nil
+}
+
+func parseUint(dst reflect.Value, s string) error {
+	n, err := strconv.ParseUint(s, 10, dst.Type().Bits())
+	if err != nil {
+		return err
+	}
+	dst.SetUint(n)
+	return nil
+}
+
+// parseFloat rejects NaN and Inf, which ParseFloat accepts.
+func parseFloat(dst reflect.Value, s string) error {
+	f, err := strconv.ParseFloat(s, dst.Type().Bits())
+	if err != nil {
+		return err
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return errNotFinite
+	}
+	dst.SetFloat(f)
+	return nil
+}
+
+// decode splits rawQuery like url.ParseQuery, including skipping pairs with a
+// semicolon or a bad escape, but sets fields directly instead of building a
+// url.Values map.
+func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
+	// done marks fields that take no more values.
+	var doneBuf [64]bool
+	done := doneBuf[:]
+	if len(p.fields) > len(doneBuf) {
+		done = make([]bool, len(p.fields))
+	}
+
+	for rawQuery != "" {
+		var pair string
+		pair, rawQuery, _ = strings.Cut(rawQuery, "&")
+		if pair == "" || strings.Contains(pair, ";") {
+			continue
+		}
+
+		rawKey, rawValue, _ := strings.Cut(pair, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			continue
+		}
+
+		i, ok := p.fieldIndex(key)
+		if !ok || done[i] {
+			continue
+		}
+
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			continue
+		}
+
+		f := &p.fields[i]
+		if !f.multi {
+			done[i] = true
+		}
+		if value == "" {
+			continue
+		}
+
+		if err := f.set(fieldByIndexAlloc(dst, f.index), value); err != nil {
+			return &QueryError{Key: key, Err: err}
+		}
+	}
+
+	return nil
+}
+
+func (p *queryPlan) fieldIndex(key string) (int, bool) {
+	if i, ok := p.byKey[key]; ok {
+		return i, true
+	}
+	for _, i := range p.folded {
+		if strings.EqualFold(key, p.fields[i].key) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// fieldByIndexAlloc is reflect.Value.FieldByIndex, but it allocates nil
+// embedded pointers instead of panicking.
+func fieldByIndexAlloc(v reflect.Value, index []int) reflect.Value {
+	for i, x := range index {
+		if i > 0 && v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				v.Set(reflect.New(v.Type().Elem()))
+			}
+			v = v.Elem()
+		}
+		v = v.Field(x)
+	}
+	return v
+}
