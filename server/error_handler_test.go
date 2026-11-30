@@ -297,16 +297,18 @@ func TestErrorHandler_MarshalFailure(t *testing.T) {
 func TestErrorHandler_InvalidMapperStatus(t *testing.T) {
 	unsetRequestIDFunc()
 
-	zero := func(err error) (*ErrorBuilder, bool) {
-		return Err(err).Status(0).Msg("bad"), true
-	}
+	for _, status := range []int{0, http.StatusEarlyHints, 1000} {
+		mapper := func(err error) (*ErrorBuilder, bool) {
+			return Err(err).Status(status).Msg("bad"), true
+		}
 
-	rec, _ := runErrorHandler(t, ErrorHandlerConfig{Mappers: []ErrorMapper{zero}}, func(http.ResponseWriter, *http.Request) error {
-		return errors.New("boom")
-	})
+		rec, _ := runErrorHandler(t, ErrorHandlerConfig{Mappers: []ErrorMapper{mapper}}, func(http.ResponseWriter, *http.Request) error {
+			return errors.New("boom")
+		})
 
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("status: got %d, want 500", rec.Code)
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("mapper status %d: got %d, want 500", status, rec.Code)
+		}
 	}
 }
 

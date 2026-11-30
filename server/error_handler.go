@@ -44,7 +44,9 @@ type ErrorHandlerConfig struct {
 //  5. cfg.Mappers, in order.
 //  6. 500 "internal server error". The message never includes the error text.
 //
-// A mapper status outside 100-999, which net/http panics on, becomes a 500.
+// A mapper status outside 200-999 becomes a 500. net/http panics on a status
+// outside 100-999, and sends a 1xx status as an informational response
+// followed by an implicit 200.
 // When the error body cannot be encoded, a fixed 500 body goes out instead, so
 // the client never gets an empty 200.
 func ErrorHandler(cfg ErrorHandlerConfig) errchain.ErrorHandler {
@@ -63,7 +65,7 @@ func ErrorHandler(cfg ErrorHandlerConfig) errchain.ErrorHandler {
 			}
 
 			bldr := errorResponse(cfg.Mappers, err)
-			if bldr.status < 100 || bldr.status > 999 {
+			if bldr.status < 200 || bldr.status > 999 {
 				bldr.Status(http.StatusInternalServerError)
 			}
 
