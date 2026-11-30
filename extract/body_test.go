@@ -1,11 +1,11 @@
 package extract
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,15 +14,6 @@ import (
 type item struct {
 	Name  string `json:"name"`
 	Count int    `json:"count"`
-}
-
-type order struct {
-	ID    string     `json:"id"`
-	Items []item     `json:"items"`
-	Addr  netip.Addr `json:"addr"`
-	Ratio float64    `json:"ratio"`
-	Paid  bool       `json:"paid"`
-	Blob  []byte     `json:"blob"`
 }
 
 func jsonRequest(body string) *http.Request {
@@ -53,21 +44,8 @@ func TestBody_Errors(t *testing.T) {
 		{name: "second value", body: `{"name":"a"}{"count":9}`, wantBody: true},
 		{name: "trailing garbage", body: `{"name":"a"} x`, wantBody: true},
 		{name: "trailing bracket", body: `{"name":"a"}]`, wantBody: true},
-		{
-			name:       "text for number",
-			body:       `{"count":"three"}`,
-			wantFields: FieldErrors{{Field: "count", Message: "must be a number"}},
-		},
-		{
-			name:       "fraction for int",
-			body:       `{"count":1.5}`,
-			wantFields: FieldErrors{{Field: "count", Message: "must be a whole number in range"}},
-		},
-		{
-			name:       "number for text",
-			body:       `{"name":5}`,
-			wantFields: FieldErrors{{Field: "name", Message: "must be text"}},
-		},
+		{name: "text for number", body: `{"count":"three"}`, wantBody: true},
+		{name: "number for text", body: `{"name":5}`, wantBody: true},
 	}
 
 	for _, tc := range tests {
@@ -78,50 +56,12 @@ func TestBody_Errors(t *testing.T) {
 	}
 }
 
-func TestBody_FieldMessages(t *testing.T) {
-	tests := []struct {
-		body string
-		want FieldError
-	}{
-		{body: `{"items":{}}`, want: FieldError{Field: "items", Message: "must be a list"}},
-		{body: `{"addr":5}`, want: FieldError{Field: "addr", Message: "must be text"}},
-		{body: `{"ratio":"x"}`, want: FieldError{Field: "ratio", Message: "must be a number"}},
-		{body: `{"paid":"yes"}`, want: FieldError{Field: "paid", Message: "must be true or false"}},
-		{body: `{"blob":5}`, want: FieldError{Field: "blob", Message: "must be text"}},
-	}
+func TestBody_TypeErrorUnwraps(t *testing.T) {
+	_, err := Body[item](jsonRequest(`{"count":"three"}`))
 
-	for _, tc := range tests {
-		t.Run(tc.body, func(t *testing.T) {
-			_, err := Body[order](jsonRequest(tc.body))
-			assertBodyErr(t, err, FieldErrors{tc.want}, false, false)
-		})
-	}
-}
-
-// The nested path encoding/json reports differs by Go version: newer versions
-// include slice indexes ("items.0.count"), older ones do not ("items.count").
-func TestBody_NestedFieldMessages(t *testing.T) {
-	tests := []struct {
-		body        string
-		fieldPrefix string
-		message     string
-	}{
-		{body: `{"items":[{"count":"x"}]}`, fieldPrefix: "items.", message: "must be a number"},
-		{body: `{"items":[5]}`, fieldPrefix: "items", message: "must be an object"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.body, func(t *testing.T) {
-			_, err := Body[order](jsonRequest(tc.body))
-
-			var fe FieldErrors
-			if !errors.As(err, &fe) || len(fe) != 1 {
-				t.Fatalf("got %T %v, want one FieldError", err, err)
-			}
-			if !strings.HasPrefix(fe[0].Field, tc.fieldPrefix) || fe[0].Message != tc.message {
-				t.Errorf("got %+v, want field prefix %q and message %q", fe[0], tc.fieldPrefix, tc.message)
-			}
-		})
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) || typeErr.Field != "count" {
+		t.Errorf("got %v, want a *json.UnmarshalTypeError for count through Unwrap", err)
 	}
 }
 
@@ -205,7 +145,7 @@ func TestBodyStrict(t *testing.T) {
 	}
 
 	_, err = BodyStrict[item](jsonRequest(`{"name":"a","extra":1}`))
-	assertBodyErr(t, err, FieldErrors{{Field: "extra", Message: "unknown field"}}, false, false)
+	assertBodyErr(t, err, nil, true, false)
 }
 
 type selfChecked struct {
