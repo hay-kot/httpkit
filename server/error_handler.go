@@ -43,7 +43,8 @@ func WithErrorLogger(h slog.Handler) ErrorHandlerOptFunc {
 }
 
 // ErrorHandler returns an errchain.ErrorHandler that writes an ErrorResp JSON
-// body for the error a handler returns. The first matching rule applies:
+// body for the error a handler returns. The first matching rule applies, and
+// a rule matches anywhere in the error chain, as errors.As and errors.Is do:
 //
 //  1. The handler already started the response, or returned a ResponseError:
 //     nothing is written.
@@ -94,7 +95,7 @@ func ErrorHandler(opts ...ErrorHandlerOptFunc) errchain.ErrorHandler {
 }
 
 func (o *errorHandlerOpts) response(err error) *ErrorBuilder {
-	if bldr := builtinResponse(err, err); bldr != nil {
+	if bldr := builtinResponse(err); bldr != nil {
 		return bldr
 	}
 
@@ -107,36 +108,31 @@ func (o *errorHandlerOpts) response(err error) *ErrorBuilder {
 	return Err(err).Status(http.StatusInternalServerError).Msg("internal server error")
 }
 
-// builtinResponse walks the error chain once, in the same order as errors.As,
-// and matches each error with one type switch. A chain of errors.As calls
-// walks the chain once for each type and allocates a target for each.
-func builtinResponse(orig, err error) *ErrorBuilder {
-	for err != nil {
-		switch e := err.(type) { //nolint:errorlint // the loop walks the chain itself
-		case *http.MaxBytesError:
-			return Err(orig).Status(http.StatusRequestEntityTooLarge).Msg("request body too large")
-		case extract.FieldErrors:
-			return fieldErrorResponse(orig, e)
-		case *extract.FieldErrors:
-			if e != nil {
-				return fieldErrorResponse(orig, *e)
-			}
-		case *extract.ParamError, *extract.BodyError:
-			return Err(orig).Status(http.StatusBadRequest).Msg(e.Error())
-		case interface{ Unwrap() []error }:
-			for _, inner := range e.Unwrap() {
-				if bldr := builtinResponse(orig, inner); bldr != nil {
-					return bldr
-				}
-			}
-			return nil
-		}
+// builtinResponse applies the built-in rules in order. Each rule matches
+// anywhere in the chain with errors.As or errors.Is, so the rule order decides,
+// not the wrap order, and custom As and Is methods take part.
+func builtinResponse(err error) *ErrorBuilder {
+	var (
+		tooLarge  *http.MaxBytesError
+		fields    extract.FieldErrors
+		fieldsPtr *extract.FieldErrors
+		param     *extract.ParamError
+		body      *extract.BodyError
+	)
 
-		if err == extract.ErrNoBody { //nolint:errorlint // the loop walks the chain itself
-			return Err(orig).Status(http.StatusBadRequest).Msg(err.Error())
-		}
-
-		err = errors.Unwrap(err)
+	switch {
+	case errors.As(err, &tooLarge):
+		return Err(err).Status(http.StatusRequestEntityTooLarge).Msg("request body too large")
+	case errors.As(err, &fields):
+		return fieldErrorResponse(err, fields)
+	case errors.As(err, &fieldsPtr) && fieldsPtr != nil:
+		return fieldErrorResponse(err, *fieldsPtr)
+	case errors.As(err, &param):
+		return Err(err).Status(http.StatusBadRequest).Msg(param.Error())
+	case errors.As(err, &body):
+		return Err(err).Status(http.StatusBadRequest).Msg(body.Error())
+	case errors.Is(err, extract.ErrNoBody):
+		return Err(err).Status(http.StatusBadRequest).Msg(extract.ErrNoBody.Error())
 	}
 
 	return nil
