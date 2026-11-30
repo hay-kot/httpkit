@@ -5,11 +5,8 @@ import (
 	"strconv"
 )
 
-// ParamError reports a path parameter that is missing or does not parse.
-//
-// Error returns a message that names the key but not the raw value or the parse
-// error, so it can go to the client as-is. Unwrap returns the parse error, or
-// nil when the value was missing.
+// ParamError is a path parameter that is missing or does not parse. Unwrap
+// returns the parse error.
 type ParamError struct {
 	Key string
 	Msg string
@@ -24,15 +21,8 @@ func (e *ParamError) Unwrap() error {
 	return e.Err
 }
 
-// Path returns the path parameter key from r.PathValue. It returns a
-// *ParamError when the value is empty.
-//
-// r.PathValue is filled by http.ServeMux patterns and by routers that call
-// r.SetPathValue, such as chi v5.2.3 and later. Path cannot tell an empty value
-// from a key the route does not have, so a misspelled key, or a router that
-// does not set path values, also gives a *ParamError on every request. An
-// empty match for a "{name...}" wildcard is rejected the same way; read
-// r.PathValue directly to accept it.
+// Path returns r.PathValue(key), or a *ParamError when it is empty. A key
+// that the route does not have is also empty.
 func Path(r *http.Request, key string) (string, error) {
 	v := r.PathValue(key)
 	if v == "" {
@@ -41,11 +31,8 @@ func Path(r *http.Request, key string) (string, error) {
 	return v, nil
 }
 
-// PathAs returns the path parameter key converted by parse. It returns a
-// *ParamError when the value is empty or parse fails; in the second case the
-// parse error is the ParamError's Unwrap value.
-//
-// Use it to plug in parsers from other packages, for example
+// PathAs returns the path parameter key converted by parse, or a *ParamError
+// when it is empty or parse fails.
 //
 //	id, err := extract.PathAs(r, "id", uuid.Parse)
 func PathAs[T any](r *http.Request, key string, parse func(string) (T, error)) (T, error) {
@@ -64,8 +51,7 @@ func PathAs[T any](r *http.Request, key string, parse func(string) (T, error)) (
 	return parsed, nil
 }
 
-// PathInt returns the path parameter key parsed as a base 10 int. See PathAs
-// for the errors it returns.
+// PathInt is PathAs with strconv.Atoi.
 func PathInt(r *http.Request, key string) (int, error) {
 	return PathAs(r, key, strconv.Atoi)
 }
