@@ -1,10 +1,15 @@
 package server
 
 import (
+	"encoding"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
+	"strconv"
+	"strings"
 
 	"github.com/hay-kot/httpkit/errchain"
 	"github.com/hay-kot/httpkit/extract"
@@ -113,28 +118,104 @@ func (o *errorHandlerOpts) response(err error) *ErrorBuilder {
 
 var defaultMappers = []ErrorMapper{RequestErrorMapper}
 
-// RequestErrorMapper handles errors from reading the request:
+// RequestErrorMapper is NewRequestErrorMapper with the default options.
+func RequestErrorMapper(err error) (*ErrorBuilder, bool) {
+	return defaultRequestErrorMapper(err)
+}
+
+var defaultRequestErrorMapper = NewRequestErrorMapper()
+
+type requestErrorOpts struct {
+	fieldErrorStatus int
+}
+
+type RequestErrorOptFunc func(*requestErrorOpts)
+
+// WithFieldErrorStatus sets the status for a value that does not fit its
+// field. The default is 422.
+func WithFieldErrorStatus(status int) RequestErrorOptFunc {
+	return func(o *requestErrorOpts) {
+		o.fieldErrorStatus = status
+	}
+}
+
+// NewRequestErrorMapper returns a mapper for errors from reading the request:
 //
 //   - *http.MaxBytesError: 413.
-//   - *extract.ParamError, *extract.QueryError, *extract.BodyError,
-//     extract.ErrNoBody: 400.
-func RequestErrorMapper(err error) (*ErrorBuilder, bool) {
-	if _, ok := as[*http.MaxBytesError](err); ok {
-		return Err(err).Status(http.StatusRequestEntityTooLarge).Msg("request body too large"), true
+//   - A value that does not fit its field: 422, or the WithFieldErrorStatus
+//     status. This is an *extract.QueryError, or an *extract.BodyError that
+//     wraps a *json.UnmarshalTypeError with a field. The message is "invalid
+//     request", and the data maps the query key or the JSON field path to a
+//     reason, such as {"servings": "must be a number"}. The reason does not
+//     hold the parse error's text, which can come from app code.
+//   - Other *extract.BodyError, extract.ErrNoBody, and *extract.ParamError:
+//     400.
+func NewRequestErrorMapper(opts ...RequestErrorOptFunc) ErrorMapper {
+	o := requestErrorOpts{fieldErrorStatus: http.StatusUnprocessableEntity}
+	for _, opt := range opts {
+		opt(&o)
 	}
-	if param, ok := as[*extract.ParamError](err); ok {
-		return Err(err).Status(http.StatusBadRequest).Msg(param.Error()), true
+
+	return func(err error) (*ErrorBuilder, bool) {
+		if _, ok := as[*http.MaxBytesError](err); ok {
+			return Err(err).Status(http.StatusRequestEntityTooLarge).Msg("request body too large"), true
+		}
+		if param, ok := as[*extract.ParamError](err); ok {
+			return Err(err).Status(http.StatusBadRequest).Msg(param.Error()), true
+		}
+		if query, ok := as[*extract.QueryError](err); ok {
+			return o.fieldError(err, query.Key, queryReason(query.Err)), true
+		}
+		if body, ok := as[*extract.BodyError](err); ok {
+			if typeErr, ok := as[*json.UnmarshalTypeError](body); ok && typeErr.Field != "" {
+				return o.fieldError(err, typeErr.Field, jsonTypeReason(typeErr)), true
+			}
+			return Err(err).Status(http.StatusBadRequest).Msg(body.Error()), true
+		}
+		if errors.Is(err, extract.ErrNoBody) {
+			return Err(err).Status(http.StatusBadRequest).Msg(extract.ErrNoBody.Error()), true
+		}
+		return nil, false
 	}
-	if query, ok := as[*extract.QueryError](err); ok {
-		return Err(err).Status(http.StatusBadRequest).Msg(query.Error()), true
+}
+
+func (o requestErrorOpts) fieldError(err error, key, reason string) *ErrorBuilder {
+	return Err(err).Status(o.fieldErrorStatus).Msg("invalid request").Data(map[string]string{key: reason})
+}
+
+func queryReason(err error) string {
+	if errors.Is(err, strconv.ErrRange) {
+		return "out of range"
 	}
-	if body, ok := as[*extract.BodyError](err); ok {
-		return Err(err).Status(http.StatusBadRequest).Msg(body.Error()), true
+	return "invalid value"
+}
+
+var textUnmarshalerType = reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()
+
+func jsonTypeReason(err *json.UnmarshalTypeError) string {
+	if reflect.PointerTo(err.Type).Implements(textUnmarshalerType) {
+		return "must be a string"
 	}
-	if errors.Is(err, extract.ErrNoBody) {
-		return Err(err).Status(http.StatusBadRequest).Msg(extract.ErrNoBody.Error()), true
+	if strings.HasPrefix(err.Value, "number ") {
+		return "invalid number"
 	}
-	return nil, false
+
+	switch err.Type.Kind() {
+	case reflect.Bool:
+		return "must be a boolean"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return "must be a number"
+	case reflect.String:
+		return "must be a string"
+	case reflect.Slice, reflect.Array:
+		return "must be an array"
+	case reflect.Map, reflect.Struct:
+		return "must be an object"
+	default:
+		return "invalid value"
+	}
 }
 
 // as is errors.AsType from Go 1.26. Its target reaches the heap only when as

@@ -89,8 +89,9 @@ func TestErrorHandler_BuiltInRules(t *testing.T) {
 		{
 			name:       "query error",
 			err:        &extract.QueryError{Key: "take", Err: errors.New("secret")},
-			wantStatus: http.StatusBadRequest,
-			wantMsg:    `invalid query parameter "take"`,
+			wantStatus: http.StatusUnprocessableEntity,
+			wantMsg:    "invalid request",
+			wantData:   map[string]any{"take": "invalid value"},
 		},
 		{
 			name:       "body error",
