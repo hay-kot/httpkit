@@ -173,7 +173,11 @@ func TestQuery_Decode(t *testing.T) {
 
 		// keys: how a key finds its field.
 		{"keys/tag exact", "tagged=x", decodeAs[qKeys](), qKeys{Tagged: "x"}},
-		{"keys/tag other case ignored", "Tagged=x&TAGGED=y", decodeAs[qKeys](), qKeys{}},
+		{"keys/tag title case", "Tagged=x", decodeAs[qKeys](), qKeys{Tagged: "x"}},
+		{"keys/tag upper case", "TAGGED=x", decodeAs[qKeys](), qKeys{Tagged: "x"}},
+		{"keys/tag first case variant wins", "TAGGED=a&tagged=b", decodeAs[qKeys](), qKeys{Tagged: "a"}},
+		{"keys/tag other case on page", "Take=5&SKIP=2", decodeAs[page](), page{Skip: 2, Take: 5}},
+		{"keys/tag other case on embedded", "TAKE=5", decodeAs[qEmbedValue](), qEmbedValue{page: page{Take: 5}}},
 		{"keys/untagged lower camel", "startTime=x", decodeAs[qKeys](), qKeys{StartTime: "x"}},
 		{"keys/untagged any case", "STARTTIME=x", decodeAs[qKeys](), qKeys{StartTime: "x"}},
 		{"keys/untagged first case variant wins", "starttime=a&StartTime=b", decodeAs[qKeys](), qKeys{StartTime: "a"}},
@@ -319,6 +323,14 @@ func TestQuery_InvalidTypes(t *testing.T) {
 		A string `query:"key"`
 		B string `query:"KEY"`
 	}
+	type duplicateFoldedRune struct {
+		LongS string `query:"ſ"`
+		S     string `query:"s"`
+	}
+	type duplicateLetterCase struct {
+		Lower string `query:"a"`
+		Upper string `query:"A"`
+	}
 
 	tests := []struct {
 		name   string
@@ -333,6 +345,8 @@ func TestQuery_InvalidTypes(t *testing.T) {
 		{"slice of slices", decodeAs[sliceOfSlices]()},
 		{"two tags with one key", decodeAs[duplicateTags]()},
 		{"two tags with one key in other case", decodeAs[duplicateCase]()},
+		{"two one-letter tags in other case", decodeAs[duplicateLetterCase]()},
+		{"two tags that fold to one key", decodeAs[duplicateFoldedRune]()},
 		{"non-struct", decodeAs[int]()},
 		{"pointer to non-struct", decodeAs[*int]()},
 	}

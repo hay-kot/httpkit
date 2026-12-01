@@ -32,8 +32,9 @@ func (e *QueryError) Unwrap() error {
 // Query decodes the URL query string into a T, then validates it like Body.
 // T must be a struct or a pointer to a struct.
 //
-// A field reads the key in its `query` tag, or its Go name matched without
-// regard to case. `query:"-"` skips a field. Embedded struct fields are read
+// A field reads the key in its `query` tag, or else its Go name. Keys match
+// without regard to case, as in gorilla/schema, so case variants count as one
+// repeated key. `query:"-"` skips a field. Embedded struct fields are read
 // as outer fields; the shallowest field wins a key, and at the same depth a
 // tagged field wins.
 //
@@ -87,7 +88,6 @@ type parseFunc func(dst reflect.Value, s string) error
 
 type queryField struct {
 	key   string
-	fold  bool // key is a Go name, matched without regard to case
 	index []int
 	multi bool // takes every value of its key
 	set   parseFunc
@@ -98,7 +98,6 @@ type queryField struct {
 type queryPlan struct {
 	fields []queryField
 	byKey  map[string]int
-	folded []int
 }
 
 var queryPlans sync.Map // reflect.Type -> queryPlanResult
@@ -143,8 +142,8 @@ type embeddedStruct struct {
 }
 
 // planFields reads t one embedding depth at a time, like encoding/json, so a
-// shallower field wins a key. Keys compare without regard to case, because an
-// untagged field matches any case of its name.
+// shallower field wins a key. Keys compare without regard to case, as decode
+// matches them.
 func planFields(t reflect.Type) (*queryPlan, error) {
 	plan := &queryPlan{byKey: map[string]int{}}
 	taken := map[string]bool{}
@@ -187,14 +186,14 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 					return nil, fmt.Errorf("field %s: unsupported type %s", sf.Name, sf.Type)
 				}
 
-				fold := !tagged || name == ""
-				if fold {
+				if name == "" {
 					name = sf.Name
+					tagged = false
 				}
 				cands = append(cands, queryCandidate{
-					field:  queryField{key: name, fold: fold, index: index, multi: f.multi, set: f.set, unmarshal: f.unmarshal},
+					field:  queryField{key: name, index: index, multi: f.multi, set: f.set, unmarshal: f.unmarshal},
 					name:   sf.Name,
-					tagged: !fold,
+					tagged: tagged,
 				})
 			}
 		}
@@ -205,9 +204,6 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 		}
 		for _, f := range won {
 			plan.byKey[f.key] = len(plan.fields)
-			if f.fold {
-				plan.folded = append(plan.folded, len(plan.fields))
-			}
 			plan.fields = append(plan.fields, f)
 		}
 
@@ -223,7 +219,7 @@ func resolveDepth(cands []queryCandidate, taken map[string]bool) ([]queryField, 
 	groups := map[string][]int{}
 	var order []string
 	for i, c := range cands {
-		k := strings.ToLower(c.field.key)
+		k := foldKey(c.field.key)
 		if taken[k] {
 			continue
 		}
@@ -247,6 +243,11 @@ func resolveDepth(cands []queryCandidate, taken map[string]bool) ([]queryField, 
 		return slices.Compare(a.index, b.index)
 	})
 	return won, nil
+}
+
+// ToLower alone misses EqualFold pairs such as U+017F and s.
+func foldKey(k string) string {
+	return strings.ToLower(strings.ToUpper(k))
 }
 
 func pickCandidate(cands []queryCandidate, group []int) (int, error) {
@@ -543,7 +544,7 @@ func (p *queryPlan) fieldIndex(key string) (int, bool) {
 	if i, ok := p.byKey[key]; ok {
 		return i, true
 	}
-	for _, i := range p.folded {
+	for i := range p.fields {
 		if strings.EqualFold(key, p.fields[i].key) {
 			return i, true
 		}
