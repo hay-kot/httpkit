@@ -32,11 +32,13 @@ func (e *QueryError) Unwrap() error {
 // Query decodes the URL query string into a T, then validates it like Body.
 // T must be a struct or a pointer to a struct.
 //
-// A field reads the key in its `query` tag, or else its Go name. Keys match
-// without regard to case, as in gorilla/schema, so case variants count as one
-// repeated key. `query:"-"` skips a field. Embedded struct fields are read
-// as outer fields; the shallowest field wins a key, and at the same depth a
-// tagged field wins.
+// A field reads the name in its `query` tag, else the name in its `json` tag,
+// else its Go name. Keys match without regard to case, as in gorilla/schema,
+// so case variants count as one repeated key. `query:"-"` skips a field, and
+// so does `json:"-"` on a field with no `query` tag. Embedded struct fields
+// are read as outer fields, even when the struct has a `json` name. The
+// shallowest field wins a key, and at the same depth a `query` tag
+// wins over a `json` tag, which wins over a Go name.
 //
 // Fields can be strings, bools, numbers, encoding.TextUnmarshaler types, and
 // pointers and slices of these. A slice takes every value of a repeated key;
@@ -131,9 +133,42 @@ func buildQueryPlan(t reflect.Type) (*queryPlan, error) {
 }
 
 type queryCandidate struct {
-	field  queryField
-	name   string // Go field name, for errors
-	tagged bool
+	field queryField
+	name  string // Go field name, for errors
+	src   keySource
+}
+
+// At one embedding depth, the highest keySource wins a key.
+type keySource int
+
+const (
+	keyFromGoName keySource = iota
+	keyFromJSONTag
+	keyFromQueryTag
+)
+
+func fieldKey(sf reflect.StructField) (key string, src keySource, skip bool) {
+	queryTag, hasQueryTag := sf.Tag.Lookup("query")
+	switch name, _, _ := strings.Cut(queryTag, ","); name {
+	case "-":
+		return "", 0, true
+	case "":
+	default:
+		return name, keyFromQueryTag, false
+	}
+
+	switch jsonTag := sf.Tag.Get("json"); jsonTag {
+	case "-":
+		if !hasQueryTag {
+			return "", 0, true
+		}
+	default:
+		if name, _, _ := strings.Cut(jsonTag, ","); name != "" {
+			return name, keyFromJSONTag, false
+		}
+	}
+
+	return sf.Name, keyFromGoName, false
 }
 
 type embeddedStruct struct {
@@ -159,13 +194,12 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 				sf := e.typ.Field(i)
 				index := appendIndex(e.index, i)
 
-				tag, tagged := sf.Tag.Lookup("query")
-				name, _, _ := strings.Cut(tag, ",")
-				if name == "-" {
+				key, src, skip := fieldKey(sf)
+				if skip {
 					continue
 				}
 
-				if sf.Anonymous && name == "" && isEmbeddedStruct(sf) {
+				if sf.Anonymous && src != keyFromQueryTag && isEmbeddedStruct(sf) {
 					et := sf.Type
 					if et.Kind() == reflect.Pointer {
 						et = et.Elem()
@@ -186,14 +220,10 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 					return nil, fmt.Errorf("field %s: unsupported type %s", sf.Name, sf.Type)
 				}
 
-				if name == "" {
-					name = sf.Name
-					tagged = false
-				}
 				cands = append(cands, queryCandidate{
-					field:  queryField{key: name, index: index, multi: f.multi, set: f.set, unmarshal: f.unmarshal},
-					name:   sf.Name,
-					tagged: tagged,
+					field: queryField{key: key, index: index, multi: f.multi, set: f.set, unmarshal: f.unmarshal},
+					name:  sf.Name,
+					src:   src,
 				})
 			}
 		}
@@ -214,7 +244,7 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 }
 
 // resolveDepth picks the fields of one depth that get a key. At the same depth
-// a tagged field wins, and any other tie is an error.
+// the field with the highest key source wins, and any other tie is an error.
 func resolveDepth(cands []queryCandidate, taken map[string]bool) ([]queryField, error) {
 	groups := map[string][]int{}
 	var order []string
@@ -255,17 +285,20 @@ func pickCandidate(cands []queryCandidate, group []int) (int, error) {
 		return group[0], nil
 	}
 
-	var tagged []int
+	var top []int
 	for _, i := range group {
-		if cands[i].tagged {
-			tagged = append(tagged, i)
+		switch {
+		case len(top) == 0 || cands[i].src > cands[top[0]].src:
+			top = []int{i}
+		case cands[i].src == cands[top[0]].src:
+			top = append(top, i)
 		}
 	}
-	if len(tagged) == 1 {
-		return tagged[0], nil
+	if len(top) == 1 {
+		return top[0], nil
 	}
 
-	a, b := cands[group[0]], cands[group[1]]
+	a, b := cands[top[0]], cands[top[1]]
 	return 0, fmt.Errorf("fields %s and %s both read the key %q", a.name, b.name, a.field.key)
 }
 

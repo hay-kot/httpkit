@@ -70,6 +70,25 @@ type qKeys struct {
 	hidden    string
 }
 
+type qJSON struct {
+	AverageRating int               `json:"averageRating"`
+	Search        string            `json:"search"          query:"q"`
+	Internal      string            `json:"-"`
+	Raw           map[string]string `json:"-"`
+	Omit          string            `json:",omitempty"`
+	Dash          string            `json:"-,"` //nolint:staticcheck // encoding/json names this key "-"; Query must agree.
+	EmptyQuery    string            `json:"emptyQuery_json" query:",omitempty"`
+	QueryKept     string            `json:"-"               query:""`
+	Ignored       string            `json:"ignored"         query:"-"`
+}
+
+type qJSONRanks struct {
+	Name    string
+	JSONKey string `json:"name"`
+	Over    string `json:"over"`
+	Winner  string `query:"over"`
+}
+
 type page struct {
 	Skip int `query:"skip"`
 	Take int `query:"take"`
@@ -93,6 +112,15 @@ type qEmbedPointer struct {
 type qEmbedHiddenPointer struct {
 	*page
 	Search string `query:"search"`
+}
+
+type qEmbedJSON struct {
+	page `json:"page"`
+}
+
+type qEmbedJSONDash struct {
+	page   `json:"-"`
+	Search string `json:"search"`
 }
 
 type qOuterWins struct {
@@ -187,6 +215,19 @@ func TestQuery_Decode(t *testing.T) {
 		{"keys/unexported skipped", "hidden=x", decodeAs[qKeys](), qKeys{}},
 		{"keys/unknown ignored", "nope=1&tagged=x", decodeAs[qKeys](), qKeys{Tagged: "x"}},
 
+		// json: untagged fields fall back to their json tag name.
+		{"json/name", "averageRating=4", decodeAs[qJSON](), qJSON{AverageRating: 4}},
+		{"json/name other case", "AVERAGERATING=4", decodeAs[qJSON](), qJSON{AverageRating: 4}},
+		{"json/query tag wins", "q=a&search=b", decodeAs[qJSON](), qJSON{Search: "a"}},
+		{"json/dash skips", "Internal=x&internal=x&Raw=x", decodeAs[qJSON](), qJSON{}},
+		{"json/empty name uses Go name", "omit=x", decodeAs[qJSON](), qJSON{Omit: "x"}},
+		{"json/dash comma names key dash", "-=x", decodeAs[qJSON](), qJSON{Dash: "x"}},
+		{"json/empty query name falls back to json", "emptyQuery_json=x&EmptyQuery=y", decodeAs[qJSON](), qJSON{EmptyQuery: "x"}},
+		{"json/dash ignored with query tag", "querykept=x", decodeAs[qJSON](), qJSON{QueryKept: "x"}},
+		{"json/query dash wins over json name", "ignored=x", decodeAs[qJSON](), qJSON{}},
+		{"json/json tag wins over Go name", "name=x", decodeAs[qJSONRanks](), qJSONRanks{JSONKey: "x"}},
+		{"json/query tag wins over json tag", "over=x", decodeAs[qJSONRanks](), qJSONRanks{Winner: "x"}},
+
 		// empty: an empty value counts as absent.
 		{"empty/int", "i=", decodeAs[qScalars](), qScalars{}},
 		{"empty/string", "s=", decodeAs[qScalars](), qScalars{}},
@@ -218,6 +259,8 @@ func TestQuery_Decode(t *testing.T) {
 		{"embed/outer untagged wins over inner tagged", "skip=1", decodeAs[qOuterUntaggedWins](), qOuterUntaggedWins{Skip: 1}},
 		{"embed/shallower wins", "x=1", decodeAs[qShallowWins](), qShallowWins{shallowX: shallowX{X: "1"}}},
 		{"embed/tagged wins at same depth", "take=3", decodeAs[qTaggedWins](), qTaggedWins{Limit: 3}},
+		{"embed/json tag on embedded struct ignored", "skip=1", decodeAs[qEmbedJSON](), qEmbedJSON{page: page{Skip: 1}}},
+		{"embed/json dash skips embedded struct", "skip=1&search=x", decodeAs[qEmbedJSONDash](), qEmbedJSONDash{Search: "x"}},
 		{"embed/self embedding stops", "name=a", decodeAs[Node](), Node{Name: "a"}},
 	}
 
@@ -327,6 +370,10 @@ func TestQuery_InvalidTypes(t *testing.T) {
 		LongS string `query:"ſ"`
 		S     string `query:"s"`
 	}
+	type duplicateJSON struct {
+		From string `json:"from"`
+		To   string `json:"FROM"`
+	}
 	type duplicateLetterCase struct {
 		Lower string `query:"a"`
 		Upper string `query:"A"`
@@ -347,6 +394,7 @@ func TestQuery_InvalidTypes(t *testing.T) {
 		{"two tags with one key in other case", decodeAs[duplicateCase]()},
 		{"two one-letter tags in other case", decodeAs[duplicateLetterCase]()},
 		{"two tags that fold to one key", decodeAs[duplicateFoldedRune]()},
+		{"two json tags with one key in other case", decodeAs[duplicateJSON]()},
 		{"non-struct", decodeAs[int]()},
 		{"pointer to non-struct", decodeAs[*int]()},
 	}
