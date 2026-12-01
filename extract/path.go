@@ -96,3 +96,36 @@ func PathAs[T any](r *http.Request, key string, parse func(string) (T, error)) (
 func PathInt(r *http.Request, key string) (int, error) {
 	return PathAs(r, key, strconv.Atoi)
 }
+
+// PathBody reads the path parameter key with PathAs, then the JSON body with
+// Body. The path is read first, so a bad path value wins over a bad body. On
+// an error, both results are zero.
+//
+//	id, req, err := extract.PathBody[uuid.UUID, updateRecipe](r, "id", uuid.Parse)
+func PathBody[K, T any](r *http.Request, key string, parse func(string) (K, error)) (K, T, error) {
+	return pathThen(r, key, parse, Body[T])
+}
+
+// PathQuery is PathBody, but it reads the query string with Query.
+func PathQuery[K, T any](r *http.Request, key string, parse func(string) (K, error)) (K, T, error) {
+	return pathThen(r, key, parse, Query[T])
+}
+
+func pathThen[K, T any](r *http.Request, key string, parse func(string) (K, error), read func(*http.Request) (T, error)) (K, T, error) {
+	var (
+		zeroK K
+		zeroT T
+	)
+
+	k, err := PathAs(r, key, parse)
+	if err != nil {
+		return zeroK, zeroT, err
+	}
+
+	v, err := read(r)
+	if err != nil {
+		return zeroK, zeroT, err
+	}
+
+	return k, v, nil
+}

@@ -20,7 +20,7 @@ It also includes some useful helpers when working with HTTP requests and respons
 
 The extract package reads typed values out of a request with typed errors that an error middleware can map to status codes.
 
-- Path parameters: `Path`, `PathInt`, and `PathAs` with any parse func (for example `uuid.Parse`)
+- Path parameters: `Path`, `PathInt`, and `PathAs` with any parse func (for example `uuid.Parse`), and `PathBody` and `PathQuery` to read a path parameter and then the body or query string in one call
 - JSON bodies: `Body` and `BodyStrict`, or `BodyInto` and `BodyStrictInto` to decode into a value you already have, with a `SetValidator` hook and `Validate()` method support
 - Query strings: `Query` decodes into a struct by `query` tag, then `json` tag name, then Go name (keys match without regard to case), or `QueryInto` to keep preset defaults, with any `encoding.TextUnmarshaler`, and the same validator hooks as `Body`. A type that implements `QueryUnmarshaler` gets every value of its key, for forms such as comma-separated lists or presence flags
 
