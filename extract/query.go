@@ -53,23 +53,42 @@ func (e *QueryError) Unwrap() error {
 //     or two fields with one key.
 func Query[T any](r *http.Request) (T, error) {
 	var v T
+	err := QueryInto(r, &v)
+	return v, err
+}
 
-	rv := reflect.ValueOf(&v).Elem()
+// QueryInto is Query, but it decodes into dst and keeps the values dst
+// already has, so a handler can preset defaults. A key that is absent or has
+// only empty values leaves its field unchanged. A present key overwrites a
+// single-value field, and its values replace a slice field rather than add to
+// it. A QueryUnmarshaler field decodes onto its current value, as
+// json.Unmarshaler does in BodyInto. When T is a pointer to a struct, a nil
+// *dst gets a new struct. Validation runs on the result.
+//
+// A nil dst gives a plain error. See Query for the other errors.
+func QueryInto[T any](r *http.Request, dst *T) error {
+	if dst == nil {
+		return errors.New("extract: QueryInto needs a non-nil dst")
+	}
+
+	rv := reflect.ValueOf(dst).Elem()
 	if rv.Kind() == reflect.Pointer {
-		rv.Set(reflect.New(rv.Type().Elem()))
+		if rv.IsNil() {
+			rv.Set(reflect.New(rv.Type().Elem()))
+		}
 		rv = rv.Elem()
 	}
 
 	plan, err := queryPlanFor(rv.Type())
 	if err != nil {
-		return v, err
+		return err
 	}
 
 	if err := plan.decode(rv, r.URL.RawQuery); err != nil {
-		return v, err
+		return err
 	}
 
-	return v, validate(rv.Addr().Interface())
+	return validate(rv.Addr().Interface())
 }
 
 // QueryUnmarshaler is implemented by types that decode themselves from every
@@ -489,11 +508,10 @@ func parseFloat(dst reflect.Value, s string) error {
 // semicolon or a bad escape, but sets fields directly instead of building a
 // url.Values map.
 func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
-	// done marks fields that take no more values.
-	var doneBuf [64]bool
-	done := doneBuf[:]
-	if len(p.fields) > len(doneBuf) {
-		done = make([]bool, len(p.fields))
+	var seenBuf [64]bool
+	seen := seenBuf[:]
+	if len(p.fields) > len(seenBuf) {
+		seen = make([]bool, len(p.fields))
 	}
 
 	// QueryUnmarshaler fields need all values at once, so they decode after
@@ -518,7 +536,11 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 		}
 
 		i, ok := p.fieldIndex(key)
-		if !ok || done[i] {
+		if !ok {
+			continue
+		}
+		f := &p.fields[i]
+		if seen[i] && !f.multi {
 			continue
 		}
 
@@ -527,7 +549,6 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 			continue
 		}
 
-		f := &p.fields[i]
 		if f.unmarshal != nil {
 			if pending == nil {
 				pending = map[int]*collected{}
@@ -542,13 +563,18 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 		}
 
 		if !f.multi {
-			done[i] = true
+			seen[i] = true
 		}
 		if value == "" {
 			continue
 		}
 
-		if err := f.set(fieldByIndexAlloc(dst, f.index), value); err != nil {
+		fv := fieldByIndexAlloc(dst, f.index)
+		if f.multi && !seen[i] {
+			seen[i] = true
+			fv.SetZero()
+		}
+		if err := f.set(fv, value); err != nil {
 			return &QueryError{Key: key, Err: err}
 		}
 	}
