@@ -90,6 +90,7 @@ func ExampleErrorHandler() {
 		httptest.NewRequest(http.MethodGet, "/items/abc", nil),
 		httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{"name":""}`)),
 		httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{"name":5}`)),
+		httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{"name":`)),
 		httptest.NewRequest(http.MethodGet, "/fail", nil),
 	} {
 		rec := httptest.NewRecorder()
@@ -104,6 +105,8 @@ func ExampleErrorHandler() {
 	// 400 {"message":"invalid path parameter \"id\": invalid value","statusCode":400}
 	// level=INFO msg="request error" method=POST path=/items status=422 error="validation failed"
 	// 422 {"message":"invalid request","statusCode":422,"data":{"name":"is required"}}
+	// level=INFO msg="request error" method=POST path=/items status=422 error="invalid request body"
+	// 422 {"message":"invalid request","statusCode":422,"data":{"name":"must be a string"}}
 	// level=INFO msg="request error" method=POST path=/items status=400 error="invalid request body"
 	// 400 {"message":"invalid request body","statusCode":400}
 	// level=ERROR msg="request error" method=GET path=/fail status=500 error="database is down"
