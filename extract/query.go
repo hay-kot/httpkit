@@ -44,13 +44,24 @@ func (e *QueryError) Unwrap() error {
 // pointers and slices of these. A slice takes every value of a repeated key;
 // other fields take the first. An empty value is treated as absent.
 //
+// A slice field can also split each value on a separator, set by a `sep`
+// option in its `query` tag: `query:"status,sep=,"` reads status=a,b,
+// status=a&status=b, and status=a,b&status=c as [a b c]. The option takes the
+// rest of the tag, so it must come last, and its separator can be a comma.
+// Values split after unescaping, so status=a%2Cb splits too, and a value
+// cannot hold the separator. Empty parts are treated as absent, and parts are
+// not trimmed. With an empty name, as in `query:",sep=,"`, the field reads its
+// `json` name or Go name and still splits. The option is only read from the
+// `query` tag.
+//
 // A QueryUnmarshaler field decodes itself.
 //
 // Errors:
 //   - *QueryError for the first value that does not parse.
 //   - The validation error, unchanged.
 //   - A plain error when T cannot be decoded, such as a map or []byte field,
-//     or two fields with one key.
+//     two fields with one key, or a sep option that is empty or on a field
+//     that is not a slice of a supported type.
 func Query[T any](r *http.Request) (T, error) {
 	var v T
 	err := QueryInto(r, &v)
@@ -110,7 +121,8 @@ type parseFunc func(dst reflect.Value, s string) error
 type queryField struct {
 	key   string
 	index []int
-	multi bool // takes every value of its key
+	multi bool   // takes every value of its key
+	sep   string // splits each value; only set on slice fields
 	set   parseFunc
 	// unmarshal is set for QueryUnmarshaler fields.
 	unmarshal func(dst reflect.Value, vals []string) error
@@ -166,28 +178,69 @@ const (
 	keyFromQueryTag
 )
 
-func fieldKey(sf reflect.StructField) (key string, src keySource, skip bool) {
+type fieldTag struct {
+	key    string
+	src    keySource
+	sep    string
+	hasSep bool
+	skip   bool
+}
+
+func readFieldTag(sf reflect.StructField) fieldTag {
 	queryTag, hasQueryTag := sf.Tag.Lookup("query")
-	switch name, _, _ := strings.Cut(queryTag, ","); name {
+	name, sep, hasSep := parseQueryTag(queryTag)
+
+	switch name {
 	case "-":
-		return "", 0, true
+		return fieldTag{skip: true}
 	case "":
 	default:
-		return name, keyFromQueryTag, false
+		return fieldTag{key: name, src: keyFromQueryTag, sep: sep, hasSep: hasSep}
 	}
 
 	switch jsonTag := sf.Tag.Get("json"); jsonTag {
 	case "-":
 		if !hasQueryTag {
-			return "", 0, true
+			return fieldTag{skip: true}
 		}
 	default:
 		if name, _, _ := strings.Cut(jsonTag, ","); name != "" {
-			return name, keyFromJSONTag, false
+			return fieldTag{key: name, src: keyFromJSONTag, sep: sep, hasSep: hasSep}
 		}
 	}
 
-	return sf.Name, keyFromGoName, false
+	return fieldTag{key: sf.Name, src: keyFromGoName, sep: sep, hasSep: hasSep}
+}
+
+const sepOption = "sep="
+
+// parseQueryTag splits a query tag into its name and sep option. The sep
+// option takes the rest of the tag, so `sep=,` and `sep=,;` keep their commas.
+// Other options are ignored.
+func parseQueryTag(tag string) (name, sep string, hasSep bool) {
+	name, opts, _ := strings.Cut(tag, ",")
+	for opts != "" {
+		if rest, ok := strings.CutPrefix(opts, sepOption); ok {
+			return name, rest, true
+		}
+		_, opts, _ = strings.Cut(opts, ",")
+	}
+	return name, "", false
+}
+
+// checkSep rejects a sep option that is empty or on a field that does not
+// append each value, such as net.IP, a slice that decodes as one text value.
+func checkSep(sep string, f queryField) error {
+	switch {
+	case sep == "":
+		return errors.New("empty sep option")
+	case f.unmarshal != nil:
+		return errors.New("sep option on a QueryUnmarshaler")
+	case !f.multi:
+		return errors.New("sep option on a field that takes one value")
+	default:
+		return nil
+	}
 }
 
 type embeddedStruct struct {
@@ -213,12 +266,15 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 				sf := e.typ.Field(i)
 				index := appendIndex(e.index, i)
 
-				key, src, skip := fieldKey(sf)
-				if skip {
+				tag := readFieldTag(sf)
+				if tag.skip {
 					continue
 				}
 
-				if sf.Anonymous && src != keyFromQueryTag && isEmbeddedStruct(sf) {
+				if sf.Anonymous && tag.src != keyFromQueryTag && isEmbeddedStruct(sf) {
+					if tag.hasSep {
+						return nil, fmt.Errorf("field %s: sep option on an embedded struct", sf.Name)
+					}
 					et := sf.Type
 					if et.Kind() == reflect.Pointer {
 						et = et.Elem()
@@ -238,12 +294,14 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 				if !ok {
 					return nil, fmt.Errorf("field %s: unsupported type %s", sf.Name, sf.Type)
 				}
+				if tag.hasSep {
+					if err := checkSep(tag.sep, f); err != nil {
+						return nil, fmt.Errorf("field %s: %w", sf.Name, err)
+					}
+				}
 
-				cands = append(cands, queryCandidate{
-					field: queryField{key: key, index: index, multi: f.multi, set: f.set, unmarshal: f.unmarshal},
-					name:  sf.Name,
-					src:   src,
-				})
+				f.key, f.index, f.sep = tag.key, index, tag.sep
+				cands = append(cands, queryCandidate{field: f, name: sf.Name, src: tag.src})
 			}
 		}
 
@@ -565,17 +623,17 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 		if !f.multi {
 			seen[i] = true
 		}
-		if value == "" {
+
+		if f.sep == "" {
+			if err := p.setValue(dst, i, seen, value); err != nil {
+				return &QueryError{Key: key, Err: err}
+			}
 			continue
 		}
-
-		fv := fieldByIndexAlloc(dst, f.index)
-		if f.multi && !seen[i] {
-			seen[i] = true
-			fv.SetZero()
-		}
-		if err := f.set(fv, value); err != nil {
-			return &QueryError{Key: key, Err: err}
+		for part := range strings.SplitSeq(value, f.sep) {
+			if err := p.setValue(dst, i, seen, part); err != nil {
+				return &QueryError{Key: key, Err: err}
+			}
 		}
 	}
 
@@ -597,6 +655,23 @@ func (p *queryPlan) decode(dst reflect.Value, rawQuery string) error {
 	}
 
 	return nil
+}
+
+// setValue sets field i from one value. An empty value is absent. The first
+// value a multi field takes clears what the field held, so values replace a
+// preset slice rather than add to it.
+func (p *queryPlan) setValue(dst reflect.Value, i int, seen []bool, value string) error {
+	if value == "" {
+		return nil
+	}
+
+	f := &p.fields[i]
+	fv := fieldByIndexAlloc(dst, f.index)
+	if f.multi && !seen[i] {
+		seen[i] = true
+		fv.SetZero()
+	}
+	return f.set(fv, value)
 }
 
 func (p *queryPlan) fieldIndex(key string) (int, bool) {
