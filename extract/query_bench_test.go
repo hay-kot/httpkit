@@ -96,3 +96,12 @@ func BenchmarkQuery_ParseError(b *testing.B) {
 		}
 	}
 }
+
+type benchSep struct {
+	Status []string `query:"status,sep=,"`
+	IDs    []int64  `query:"ids,sep=,"`
+}
+
+func BenchmarkQuery_Sep(b *testing.B) {
+	benchQuery[benchSep](b, "status=open,closed,archived&ids=1,2,3,4&status=draft")
+}

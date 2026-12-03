@@ -22,7 +22,7 @@ The extract package reads typed values out of a request with typed errors that a
 
 - Path parameters: `Path`, `PathInt`, and `PathAs` with any parse func (for example `uuid.Parse`), and `PathBody` and `PathQuery` to read a path parameter and then the body or query string in one call
 - JSON bodies: `Body` and `BodyStrict`, or `BodyInto` and `BodyStrictInto` to decode into a value you already have, with a `SetValidator` hook and `Validate()` method support
-- Query strings: `Query` decodes into a struct by `query` tag, then `json` tag name, then Go name (keys match without regard to case), or `QueryInto` to keep preset defaults, with any `encoding.TextUnmarshaler`, and the same validator hooks as `Body`. A type that implements `QueryUnmarshaler` gets every value of its key, for forms such as comma-separated lists or presence flags
+- Query strings: `Query` decodes into a struct by `query` tag, then `json` tag name, then Go name (keys match without regard to case), or `QueryInto` to keep preset defaults, with any `encoding.TextUnmarshaler`, and the same validator hooks as `Body`. A slice field reads repeated keys (`status=a&status=b`), and a `sep` tag option also splits each value, so `query:"status,sep=,"` reads `status=a,b` too. The option must come last in the tag. A type that implements `QueryUnmarshaler` gets every value of its key, for forms such as comma-separated lists or presence flags
 
 ### errchain
 
