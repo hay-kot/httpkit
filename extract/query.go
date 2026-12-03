@@ -179,39 +179,37 @@ const (
 )
 
 type fieldTag struct {
-	key  string
-	src  keySource
-	sep  string
-	skip bool
+	key    string
+	src    keySource
+	sep    string
+	hasSep bool
+	skip   bool
 }
 
-func readFieldTag(sf reflect.StructField) (fieldTag, error) {
+func readFieldTag(sf reflect.StructField) fieldTag {
 	queryTag, hasQueryTag := sf.Tag.Lookup("query")
-	name, sep, err := parseQueryTag(queryTag)
-	if err != nil {
-		return fieldTag{}, err
-	}
+	name, sep, hasSep := parseQueryTag(queryTag)
 
 	switch name {
 	case "-":
-		return fieldTag{skip: true}, nil
+		return fieldTag{skip: true}
 	case "":
 	default:
-		return fieldTag{key: name, src: keyFromQueryTag, sep: sep}, nil
+		return fieldTag{key: name, src: keyFromQueryTag, sep: sep, hasSep: hasSep}
 	}
 
 	switch jsonTag := sf.Tag.Get("json"); jsonTag {
 	case "-":
 		if !hasQueryTag {
-			return fieldTag{skip: true}, nil
+			return fieldTag{skip: true}
 		}
 	default:
 		if name, _, _ := strings.Cut(jsonTag, ","); name != "" {
-			return fieldTag{key: name, src: keyFromJSONTag, sep: sep}, nil
+			return fieldTag{key: name, src: keyFromJSONTag, sep: sep, hasSep: hasSep}
 		}
 	}
 
-	return fieldTag{key: sf.Name, src: keyFromGoName, sep: sep}, nil
+	return fieldTag{key: sf.Name, src: keyFromGoName, sep: sep, hasSep: hasSep}
 }
 
 const sepOption = "sep="
@@ -219,18 +217,30 @@ const sepOption = "sep="
 // parseQueryTag splits a query tag into its name and sep option. The sep
 // option takes the rest of the tag, so `sep=,` and `sep=,;` keep their commas.
 // Other options are ignored.
-func parseQueryTag(tag string) (name, sep string, err error) {
+func parseQueryTag(tag string) (name, sep string, hasSep bool) {
 	name, opts, _ := strings.Cut(tag, ",")
 	for opts != "" {
 		if rest, ok := strings.CutPrefix(opts, sepOption); ok {
-			if rest == "" {
-				return "", "", errors.New("empty sep option")
-			}
-			return name, rest, nil
+			return name, rest, true
 		}
 		_, opts, _ = strings.Cut(opts, ",")
 	}
-	return name, "", nil
+	return name, "", false
+}
+
+// checkSep rejects a sep option that is empty or on a field that does not
+// append each value, such as net.IP, a slice that decodes as one text value.
+func checkSep(sep string, f queryField) error {
+	switch {
+	case sep == "":
+		return errors.New("empty sep option")
+	case f.unmarshal != nil:
+		return errors.New("sep option on a QueryUnmarshaler")
+	case !f.multi:
+		return errors.New("sep option on a field that takes one value")
+	default:
+		return nil
+	}
 }
 
 type embeddedStruct struct {
@@ -256,16 +266,13 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 				sf := e.typ.Field(i)
 				index := appendIndex(e.index, i)
 
-				tag, err := readFieldTag(sf)
-				if err != nil {
-					return nil, fmt.Errorf("field %s: %w", sf.Name, err)
-				}
+				tag := readFieldTag(sf)
 				if tag.skip {
 					continue
 				}
 
 				if sf.Anonymous && tag.src != keyFromQueryTag && isEmbeddedStruct(sf) {
-					if tag.sep != "" {
+					if tag.hasSep {
 						return nil, fmt.Errorf("field %s: sep option on an embedded struct", sf.Name)
 					}
 					et := sf.Type
@@ -287,8 +294,10 @@ func planFields(t reflect.Type) (*queryPlan, error) {
 				if !ok {
 					return nil, fmt.Errorf("field %s: unsupported type %s", sf.Name, sf.Type)
 				}
-				if tag.sep != "" && (sf.Type.Kind() != reflect.Slice || f.unmarshal != nil) {
-					return nil, fmt.Errorf("field %s: sep option on non-slice type %s", sf.Name, sf.Type)
+				if tag.hasSep {
+					if err := checkSep(tag.sep, f); err != nil {
+						return nil, fmt.Errorf("field %s: %w", sf.Name, err)
+					}
 				}
 
 				f.key, f.index, f.sep = tag.key, index, tag.sep

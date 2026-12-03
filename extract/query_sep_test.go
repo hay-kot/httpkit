@@ -2,6 +2,7 @@ package extract
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"reflect"
@@ -153,6 +154,9 @@ func TestQuery_SepInvalidTypes(t *testing.T) {
 	type emptySepNoName struct {
 		S []string `query:",sep="`
 	}
+	type onTextSlice struct {
+		IP net.IP `query:"ip,sep=,"`
+	}
 	type onEmbedded struct {
 		page `query:",sep=,"`
 	}
@@ -162,9 +166,10 @@ func TestQuery_SepInvalidTypes(t *testing.T) {
 		decode  func(*http.Request) (any, error)
 		message string
 	}{
-		{"string", decodeAs[onString](), "sep option on non-slice type string"},
-		{"pointer", decodeAs[onPointer](), "sep option on non-slice type *string"},
-		{"query unmarshaler", decodeAs[onUnmarshaler](), "sep option on non-slice type extract.sepUnmarshaler"},
+		{"string", decodeAs[onString](), "sep option on a field that takes one value"},
+		{"pointer", decodeAs[onPointer](), "sep option on a field that takes one value"},
+		{"text unmarshaler slice type", decodeAs[onTextSlice](), "sep option on a field that takes one value"},
+		{"query unmarshaler", decodeAs[onUnmarshaler](), "sep option on a QueryUnmarshaler"},
 		{"slice of query unmarshaler", decodeAs[onUnmarshalerSlice](), "unsupported type"},
 		{"[]byte", decodeAs[onBytes](), "unsupported type"},
 		{"empty sep", decodeAs[emptySep](), "empty sep option"},
@@ -191,33 +196,42 @@ func TestQuery_SepInvalidTypes(t *testing.T) {
 
 func TestParseQueryTag(t *testing.T) {
 	tests := []struct {
-		tag     string
-		name    string
-		sep     string
-		wantErr bool
+		tag    string
+		name   string
+		sep    string
+		hasSep bool
 	}{
 		{"", "", "", false},
 		{"kind", "kind", "", false},
 		{"kind,omitempty", "kind", "", false},
-		{"kind,sep=,", "kind", ",", false},
-		{"kind,sep=,,", "kind", ",,", false},
-		{"kind,sep=|", "kind", "|", false},
-		{"kind,omitempty,sep=,", "kind", ",", false},
-		{"kind,sep=,omitempty", "kind", ",omitempty", false},
-		{",sep=,", "", ",", false},
-		{"-,sep=,", "-", ",", false},
-		{"kind,sep=", "", "", true},
+		{"kind,sep=,", "kind", ",", true},
+		{"kind,sep=,,", "kind", ",,", true},
+		{"kind,sep=|", "kind", "|", true},
+		{"kind,omitempty,sep=,", "kind", ",", true},
+		{"kind,sep=,omitempty", "kind", ",omitempty", true},
+		{",sep=,", "", ",", true},
+		{"-,sep=,", "-", ",", true},
+		{"kind,sep=", "kind", "", true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.tag, func(t *testing.T) {
-			name, sep, err := parseQueryTag(tc.tag)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("err: got %v, want error %v", err, tc.wantErr)
-			}
-			if name != tc.name || sep != tc.sep {
-				t.Errorf("got (%q, %q), want (%q, %q)", name, sep, tc.name, tc.sep)
+			name, sep, hasSep := parseQueryTag(tc.tag)
+			if name != tc.name || sep != tc.sep || hasSep != tc.hasSep {
+				t.Errorf("got (%q, %q, %v), want (%q, %q, %v)", name, sep, hasSep, tc.name, tc.sep, tc.hasSep)
 			}
 		})
+	}
+}
+
+func TestQuery_SepIgnoredOnSkippedFields(t *testing.T) {
+	type skipped struct {
+		hidden []string `query:"hidden,sep="`
+		Dash   []string `query:"-,sep="`
+		Y      string   `query:"y"`
+	}
+	got, err := Query[skipped](queryRequest("y=a"))
+	if err != nil || got.Y != "a" || got.hidden != nil {
+		t.Errorf("got %+v, %v, want Y=a and no error", got, err)
 	}
 }
