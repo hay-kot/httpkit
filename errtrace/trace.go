@@ -1,4 +1,6 @@
 // Package errtrace provides a simple way to annotate errors with the stack trace of the caller.
+//
+// Deprecated: use github.com/hay-kot/appkit/stackerr instead.
 package errtrace
 
 import (
